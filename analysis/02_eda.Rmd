@@ -1,0 +1,430 @@
+---
+title: "Swiss fuel prices and the Russia-Ukraine war – Exploratory Data Analysis"
+subtitle: "DASB HS2026 – Group 3"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.5, dpi = 110)
+# Alle Pfade relativ zum Repo-Root
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+```{r load}
+source("R/01_prepare_data.R")
+library(knitr)
+
+df <- prepare_data()
+
+fuel_labels <- c(benzin = "Petrol 95", diesel = "Diesel", heizoel = "Heating oil")
+col_region  <- c("Switzerland" = "#d62728", "EU (in CHF)" = "#1f77b4")
+
+# Langformat: eine Zeile pro Monat und Treibstoff
+long <- map_dfr(FUELS, function(f) {
+  df %>% transmute(
+    date, year, month, period, war, hgt, hgt_anom, season, winter_type,
+    eur_chf, d_eur_chf,
+    fuel   = fuel_labels[[f]],
+    ch     = .data[[paste0("ch_", f)]],
+    eu_eur = .data[[paste0("eu_", f)]],
+    eu     = .data[[paste0("eu_", f, "_chf")]],
+    gap    = .data[[paste0("gap_", f)]],
+    idx_ch = .data[[paste0("idx_ch_", f)]],
+    idx_eu = .data[[paste0("idx_eu_", f)]],
+    d_ch   = .data[[paste0("d_ch_", f)]],
+    d_eu   = .data[[paste0("d_eu_", f)]]
+  )
+}) %>% mutate(fuel = factor(fuel, levels = fuel_labels))
+
+# Kriegsperiode grau hinterlegen
+war_shade <- function() {
+  annotate("rect", xmin = WAR_START, xmax = max(df$date),
+           ymin = -Inf, ymax = Inf, fill = "grey50", alpha = 0.10)
+}
+theme_set(theme_minimal(base_size = 12) + theme(legend.position = "bottom"))
+```
+
+# Data overview
+
+The analysis uses one monthly dataset built by `R/01_prepare_data.R` from four public sources:
+
+| Variable | Source | Unit | Frequency (raw) |
+|---|---|---|---|
+| Swiss average prices petrol 95, diesel, heating oil | BFS, consumer price index (LIK) average prices | CHF/l (heating oil: 3'001–6'000 l order) | monthly |
+| EU prices petrol 95, diesel, heating oil | EU Commission, Weekly Oil Bulletin (EU weighted average, incl. taxes) | EUR/l | weekly → monthly mean |
+| EUR/CHF exchange rate | SNB | CHF per 1 EUR | monthly mean |
+| Heating degree days (HGT) | BFE | degree days | monthly |
+
+```{r overview}
+tibble(
+  Months       = nrow(df),
+  From         = format(min(df$date), "%Y-%m"),
+  To           = format(max(df$date), "%Y-%m"),
+  `Pre-war months` = sum(df$war == 0),
+  `War months`     = sum(df$war == 1),
+  `Missing price/FX values` = sum(is.na(select(df, starts_with("ch_"), starts_with("eu_"), eur_chf)))
+) %>% kable()
+```
+
+**Important:** the series measure different things. Swiss and EU prices contain different taxes (e.g. the Swiss mineral-oil tax is a fixed amount per litre), so we mostly compare **movements** (indices with 2019 = 100 and monthly % changes) rather than price levels. The war indicator is a *period marker*, not proof of a causal effect: other things changed in 2022 too (post-COVID demand recovery, inflation, interest rates).
+
+```{r summary-stats}
+long %>%
+  group_by(fuel, period) %>%
+  summarise(across(c(ch, eu), list(mean = mean, sd = sd, min = min, max = max)),
+            .groups = "drop") %>%
+  kable(digits = 2, caption = "Price statistics (CHF/l) by fuel and period")
+```
+
+# How did prices evolve? (Trends)
+
+## Price levels
+
+```{r levels, fig.height=6}
+long %>%
+  select(date, fuel, Switzerland = ch, `EU (in CHF)` = eu) %>%
+  pivot_longer(-c(date, fuel), names_to = "region", values_to = "price") %>%
+  ggplot(aes(date, price, colour = region)) +
+  war_shade() +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ fuel, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = col_region) +
+  labs(title = "Fuel prices in Switzerland vs. EU (EU converted to CHF)",
+       subtitle = "Shaded: war period (from 03/2022)", x = NULL, y = "CHF per litre", colour = NULL)
+```
+
+## Indexed prices (2019 = 100)
+
+Indexing removes the level difference caused by taxes and shows the relative movement.
+
+```{r index, fig.height=6}
+long %>%
+  select(date, fuel, Switzerland = idx_ch, `EU (in CHF)` = idx_eu) %>%
+  pivot_longer(-c(date, fuel), names_to = "region", values_to = "index") %>%
+  ggplot(aes(date, index, colour = region)) +
+  war_shade() +
+  geom_hline(yintercept = 100, colour = "grey60") +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ fuel, ncol = 1) +
+  scale_colour_manual(values = col_region) +
+  labs(title = "Price index (2019 average = 100)", x = NULL, y = "Index", colour = NULL)
+```
+
+```{r peaks}
+long %>%
+  filter(date >= as.Date("2019-01-01")) %>%
+  group_by(fuel) %>%
+  summarise(
+    `CH peak (CHF/l)` = max(ch), `CH peak month` = format(date[which.max(ch)], "%Y-%m"),
+    `CH peak index`   = max(idx_ch),
+    `EU peak (CHF/l)` = max(eu), `EU peak month` = format(date[which.max(eu)], "%Y-%m"),
+    `EU peak index`   = max(idx_eu)
+  ) %>% kable(digits = 2, caption = "Peaks since 2019")
+```
+
+# Was there a substantial change after February 2022? (H1)
+
+To compare like with like we use two windows of equal length directly before and after the invasion: **03/2019–02/2022** (pre-war) and **03/2022–02/2025** (war). The pre-war window includes the COVID price dip of 2020, which lowers its average – this has to be kept in mind.
+
+```{r h1-table}
+win <- long %>%
+  mutate(window = case_when(
+    date >= as.Date("2019-03-01") & date <= as.Date("2022-02-01") ~ "pre",
+    date >= as.Date("2022-03-01") & date <= as.Date("2025-02-01") ~ "war",
+    TRUE ~ NA_character_)) %>%
+  filter(!is.na(window))
+
+h1 <- win %>%
+  group_by(fuel, window) %>%
+  summarise(ch = mean(ch), eu = mean(eu), .groups = "drop") %>%
+  pivot_wider(names_from = window, values_from = c(ch, eu)) %>%
+  mutate(`CH change %` = 100 * (ch_war / ch_pre - 1),
+         `EU change %` = 100 * (eu_war / eu_pre - 1))
+
+kable(h1, digits = 2, col.names = c("Fuel", "CH pre", "CH war", "EU pre", "EU war",
+                                    "CH change %", "EU change %"),
+      caption = "Mean price (CHF/l) in the 36 months before vs. after the invasion")
+```
+
+```{r h1-box}
+win %>%
+  mutate(window = recode(window, pre = "03/2019–02/2022", war = "03/2022–02/2025")) %>%
+  select(fuel, window, Switzerland = ch, `EU (in CHF)` = eu) %>%
+  pivot_longer(c(Switzerland, `EU (in CHF)`), names_to = "region", values_to = "price") %>%
+  ggplot(aes(window, price, fill = region)) +
+  geom_boxplot(alpha = 0.7, outlier.size = 1) +
+  facet_wrap(~ fuel, scales = "free_y") +
+  scale_fill_manual(values = col_region) +
+  labs(title = "Price distribution before vs. after the invasion", x = NULL, y = "CHF per litre", fill = NULL)
+```
+
+```{r h1-test}
+# Welch-t-Test als einfache Orientierung. Achtung: Monatswerte sind
+# autokorreliert, die p-Werte sind deshalb zu optimistisch.
+win %>%
+  group_by(fuel) %>%
+  summarise(t_test_p = t.test(ch ~ window)$p.value,
+            wilcox_p = wilcox.test(ch ~ window, exact = FALSE)$p.value) %>%
+  kable(digits = 4, caption = "Swiss prices pre vs. war window: test p-values (indicative only, autocorrelated data)")
+```
+
+## Volatility
+
+```{r volatility}
+long %>%
+  filter(!is.na(d_ch)) %>%
+  group_by(fuel, period) %>%
+  summarise(`SD monthly change CH (%)` = sd(d_ch),
+            `SD monthly change EU (%)` = sd(d_eu), .groups = "drop") %>%
+  kable(digits = 2, caption = "Volatility: standard deviation of monthly % changes")
+```
+
+```{r rolling-vol}
+long %>%
+  group_by(fuel) %>%
+  mutate(Switzerland   = zoo::rollapply(d_ch, 12, sd, fill = NA, align = "right"),
+         `EU (in CHF)` = zoo::rollapply(d_eu, 12, sd, fill = NA, align = "right")) %>%
+  ungroup() %>%
+  select(date, fuel, Switzerland, `EU (in CHF)`) %>%
+  pivot_longer(-c(date, fuel), names_to = "region", values_to = "vol") %>%
+  ggplot(aes(date, vol, colour = region)) +
+  war_shade() +
+  geom_line(linewidth = 0.8, na.rm = TRUE) +
+  facet_wrap(~ fuel, ncol = 1) +
+  scale_colour_manual(values = col_region) +
+  labs(title = "Rolling 12-month volatility of monthly price changes", x = NULL, y = "SD (%)", colour = NULL)
+```
+
+# How strongly are Swiss and EU prices related? (H2)
+
+Correlating two trending price **levels** almost always gives a high value (spurious correlation). The more honest test is to correlate the **monthly changes**.
+
+```{r cor-table}
+cors <- long %>%
+  filter(!is.na(d_ch)) %>%
+  group_by(fuel) %>%
+  summarise(`r levels` = cor(ch, eu),
+            `r changes (all)` = cor(d_ch, d_eu),
+            `r changes pre-war` = cor(d_ch[war == 0], d_eu[war == 0]),
+            `r changes war` = cor(d_ch[war == 1], d_eu[war == 1]))
+kable(cors, digits = 2, caption = "Pearson correlation Swiss vs. EU (CHF) prices")
+```
+
+```{r scatter-changes, fig.height=4}
+long %>%
+  filter(!is.na(d_ch)) %>%
+  ggplot(aes(d_eu, d_ch, colour = period)) +
+  geom_hline(yintercept = 0, colour = "grey70") + geom_vline(xintercept = 0, colour = "grey70") +
+  geom_point(alpha = 0.6) +
+  geom_smooth(method = "lm", se = FALSE) +
+  facet_wrap(~ fuel) +
+  scale_colour_manual(values = c("grey40", "#d62728")) +
+  labs(title = "Monthly % change: Switzerland vs. EU (same month)",
+       x = "EU change (%)", y = "Swiss change (%)", colour = NULL)
+```
+
+## Price gap Switzerland – EU
+
+```{r gap, fig.height=5}
+long %>%
+  ggplot(aes(date, gap)) +
+  war_shade() +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_line(colour = "#555555", linewidth = 0.7) +
+  facet_wrap(~ fuel, ncol = 1, scales = "free_y") +
+  labs(title = "Price gap: Swiss price minus EU price (both CHF/l)",
+       subtitle = "Positive = Switzerland more expensive", x = NULL, y = "CHF per litre")
+```
+
+```{r gap-table}
+long %>%
+  group_by(fuel, period) %>%
+  summarise(`mean gap` = mean(gap), `sd gap` = sd(gap), .groups = "drop") %>%
+  kable(digits = 3, caption = "Mean Swiss–EU price gap (CHF/l)")
+```
+
+# Is there a time lag? (H3, first look)
+
+Correlation between the Swiss monthly change and the EU monthly change *k* months earlier. A peak at k > 0 means Swiss prices follow the EU with a delay. Formal testing follows in the modelling part.
+
+```{r ccf}
+lag_cor <- long %>%
+  group_by(fuel) %>%
+  arrange(date, .by_group = TRUE) %>%
+  reframe(lag = 0:6,
+          r = map_dbl(0:6, ~ cor(d_ch, dplyr::lag(d_eu, .x), use = "complete.obs")))
+
+n_eff <- sum(!is.na(df$d_ch_benzin))
+ci <- 1.96 / sqrt(n_eff)
+
+ggplot(lag_cor, aes(factor(lag), r)) +
+  geom_col(fill = "#1f77b4") +
+  geom_hline(yintercept = c(-ci, ci), linetype = "dashed", colour = "grey40") +
+  facet_wrap(~ fuel) +
+  labs(title = "Correlation of Swiss change with EU change k months earlier",
+       subtitle = "Dashed: approx. 95% band for zero correlation", x = "Lag k (months)", y = "r")
+```
+
+```{r ccf-table}
+lag_cor %>%
+  pivot_wider(names_from = lag, values_from = r, names_prefix = "lag ") %>%
+  kable(digits = 2)
+```
+
+# Exchange rate (H5)
+
+```{r fx, fig.height=3.5}
+ggplot(df, aes(date, eur_chf)) +
+  war_shade() +
+  geom_line(colour = "steelblue", linewidth = 0.8) +
+  labs(title = "EUR/CHF exchange rate", subtitle = "Falling = stronger franc",
+       x = NULL, y = "CHF per 1 EUR")
+```
+
+The franc appreciated strongly over the period, which makes imports from the euro area cheaper. How much did that dampen the price shock? We compare the EU price converted at the actual rate with the EU price converted at the constant 2019 average rate.
+
+```{r fx-effect, fig.height=5}
+fx_2019 <- mean(df$eur_chf[df$year == 2019])
+
+fx_eff <- long %>%
+  filter(date >= as.Date("2019-01-01")) %>%
+  mutate(`actual rate` = eu, `constant 2019 rate` = eu_eur * fx_2019)
+
+fx_eff %>%
+  select(date, fuel, `actual rate`, `constant 2019 rate`) %>%
+  pivot_longer(-c(date, fuel), names_to = "conversion", values_to = "price") %>%
+  ggplot(aes(date, price, colour = conversion, linetype = conversion)) +
+  war_shade() +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ fuel, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = c("#1f77b4", "grey40")) +
+  labs(title = "EU price in CHF: actual exchange rate vs. constant 2019 rate",
+       x = NULL, y = "CHF per litre", colour = NULL, linetype = NULL)
+```
+
+```{r fx-table}
+fx_eff %>%
+  filter(war == 1) %>%
+  group_by(fuel) %>%
+  summarise(`mean saving CHF/l` = mean(`constant 2019 rate` - `actual rate`),
+            `mean saving %` = 100 * mean(1 - `actual rate` / `constant 2019 rate`)) %>%
+  kable(digits = 3, caption = "War period: how much cheaper EU fuel was in CHF thanks to the stronger franc")
+
+long %>%
+  filter(!is.na(d_ch)) %>%
+  group_by(fuel) %>%
+  summarise(`r(CH change, EUR/CHF change)` = cor(d_ch, d_eur_chf)) %>%
+  kable(digits = 2)
+```
+
+# Weather and seasonality (H4)
+
+## Seasonal pattern of heating degree days
+
+```{r hgt-season, fig.height=3.5}
+df %>%
+  group_by(month) %>%
+  summarise(mean = mean(hgt), norm = first(hgt_norm)) %>%
+  ggplot(aes(month, mean)) +
+  geom_col(fill = "#1f77b4", alpha = 0.8) +
+  geom_point(aes(y = norm), colour = "black") +
+  scale_x_continuous(breaks = 1:12, labels = month.abb) +
+  labs(title = "Mean heating degree days per month 2005–2026",
+       subtitle = "Dots: 1991–2020 norm", x = NULL, y = "HGT")
+```
+
+## Cold vs. warm winters
+
+A winter (heating season October–April) is classified by its total heating degree days relative to the other winters in the period: lowest third = **warm**, highest third = **cold**.
+
+```{r winter-table}
+winters <- df %>%
+  filter(!is.na(season)) %>%
+  distinct(season, season_hgt, winter_type) %>%
+  arrange(season)
+kable(winters, digits = 0, col.names = c("Season", "Total HGT", "Type"))
+```
+
+```{r winter-trend, fig.height=3.5}
+ggplot(winters, aes(season, season_hgt, fill = winter_type)) +
+  geom_col() +
+  scale_fill_manual(values = c(warm = "#ff7f0e", normal = "grey60", cold = "#1f77b4")) +
+  labs(title = "Heating degree days per heating season", x = NULL, y = "Total HGT", fill = NULL) +
+  theme(axis.text.x = element_text(angle = 60, hjust = 1))
+```
+
+## Do prices react to the weather?
+
+If weather drives prices, we would expect heating oil – but not petrol or diesel – to move with heating degree days. Petrol and diesel therefore serve as a **comparison group**.
+
+```{r season-prices}
+long %>%
+  filter(!is.na(d_ch)) %>%
+  group_by(fuel, month) %>%
+  summarise(mean_change = mean(d_ch), .groups = "drop") %>%
+  ggplot(aes(month, mean_change)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_col(fill = "#d62728", alpha = 0.8) +
+  facet_wrap(~ fuel) +
+  scale_x_continuous(breaks = 1:12, labels = substr(month.abb, 1, 1)) +
+  labs(title = "Average Swiss monthly price change by calendar month",
+       x = NULL, y = "Mean change (%)")
+```
+
+```{r hgt-cor}
+long %>%
+  filter(month %in% c(10:12, 1:4), !is.na(d_ch)) %>%
+  group_by(fuel) %>%
+  summarise(`r(HGT anomaly, CH change)` = cor(hgt_anom, d_ch),
+            `r(HGT anomaly, gap)`       = cor(hgt_anom, gap),
+            n = n()) %>%
+  kable(digits = 2, caption = "Heating season months only: correlation with heating-degree-day anomaly")
+```
+
+```{r winter-box}
+long %>%
+  filter(!is.na(winter_type), !is.na(d_ch)) %>%
+  ggplot(aes(winter_type, gap, fill = winter_type)) +
+  geom_boxplot(alpha = 0.7, show.legend = FALSE) +
+  facet_wrap(~ fuel, scales = "free_y") +
+  scale_fill_manual(values = c(warm = "#ff7f0e", normal = "grey60", cold = "#1f77b4")) +
+  labs(title = "Swiss–EU price gap during warm, normal and cold winters",
+       x = NULL, y = "Gap (CHF/l)")
+```
+
+# Summary of findings
+
+```{r findings-numbers, include=FALSE}
+f <- function(x) formatC(x, format = "f", digits = 0)
+h1_ho <- h1 %>% filter(fuel == "Heating oil")
+h1_pe <- h1 %>% filter(fuel == "Petrol 95")
+```
+
+**H1 – Change after February 2022: supported.** In the 36 months after the invasion, Swiss prices were on average `r f(h1_pe$"CH change %")` % (petrol) to `r f(h1_ho$"CH change %")` % (heating oil) higher than in the 36 months before. Heating oil was hit hardest (Swiss index peak about 175 in August 2022). Volatility also rose in the war period, more in the EU than in Switzerland. Caveat: the pre-war window contains the 2020 COVID dip.
+
+**H2 – Relationship with EU prices: supported.** Monthly *changes* of Swiss and EU prices correlate strongly (r ≈ 0.7 for petrol/diesel, ≈ 0.8 for heating oil). The correlation is slightly *lower* in the war period, i.e. Swiss prices followed the EU somewhat less closely during the turbulence.
+
+**H3 – Time lag: supported for petrol and diesel.** For petrol and diesel the EU change of the *previous* month is almost as strongly correlated with the Swiss change as the same-month change (r ≈ 0.7 at lag 0 and lag 1, then drops to ~0 from lag 3). Heating oil reacts mostly within the same month. Part of the lag-1 correlation may come from autocorrelation in the EU series itself (monthly means of weekly data); the modelling part separates this with a lagged regression.
+
+**H5 – Exchange rate: important, but differently than expected.** The franc was on average about 14 % stronger during the war period than in 2019, which made EU fuel roughly 0.2–0.3 CHF/l cheaper in francs. Month-to-month exchange-rate changes correlate only weakly with Swiss price changes (r ≈ 0.15). At the same time the **Swiss–EU price gap widened** after 2022 for all three fuels (petrol: from about −0.16 to +0.11 CHF/l). This suggests that Swiss consumers did not fully benefit from the stronger franc. The same pattern is visible earlier in the index chart: until 2015, when the euro was worth 1.20–1.60 CHF, the EU index (in CHF) lies clearly above the Swiss index; after the SNB gave up the minimum exchange rate in January 2015 the two lines converge. Possible alternative explanation: temporary fuel-tax cuts in several EU countries in 2022 lowered the EU average.
+
+**H4 – Weather: no visible effect on prices.** Heating degree days follow a clear seasonal pattern, but Swiss price changes show no relation to how cold a month is (r < 0.1), and heating oil – the only fuel used for heating – behaves no differently from petrol and diesel. The negative correlation between the heating-degree-day anomaly and the price gap appears for *all* fuels, including petrol, so it is a time effect (the war winters 2022/23–2024/25 were all warm *and* had a high gap), not a weather effect. This fits the expectation that prices are set on the European market rather than by Swiss demand.
+
+**Note – second price shock in 2026.** From March 2026 prices jump again (Swiss heating oil from 0.91 to 1.54 CHF/l by September 2026), of a similar size as in 2022. Since the war indicator is 1 for the whole period from 03/2022, this second shock is mixed into the "war period" averages above; the modelling part treats it separately.
+
+# Limitations
+
+- **Monthly resolution, short war period.** About `r sum(df$war)` war months. Short spikes (a few weeks) are smoothed out by monthly averages.
+- **Different measurements.** Swiss and EU prices include different taxes and margins; we therefore focus on indexed series and percentage changes.
+- **Correlation ≠ causation.** 2022 also brought post-COVID demand recovery, general inflation and interest-rate changes. The war dummy marks a period, not a cause.
+- **Autocorrelation.** Monthly values are not independent, so simple test p-values are too optimistic.
+- **Structural change.** The long-term move away from fossil heating (heat pumps) and towards electric vehicles may shift demand. We have no consumption data in the dataset; this is discussed qualitatively.
+- **Weather = Swiss only.** Heating degree days describe Swiss demand, while prices are set on the European market, so a weak weather link is expected.

@@ -79,10 +79,10 @@ read_fx <- function(path = "Euro Exchange.xlsx") {
 #   hgt_norm     = Mittel desselben Kalendermonats 1991-2020
 #   hgt_anom     = Abweichung vom Normwert (positiv = kälter als normal)
 #   season       = Heizsaison Okt-Apr, z.B. "2021/22" (Mai-Sep = NA)
-#   winter_type  = kalt / normal / warm: Saisonsumme HGT im Vergleich zu den
+#   winter_type  = cold / normal / warm: Saisonsumme HGT im Vergleich zu den
 #                  Terzilen der Saisonsummen im Analysezeitraum. (Gegenüber
 #                  1991-2020 wären wegen der Erwärmung fast alle Winter seit
-#                  2013 "warm" -> keine Unterscheidung innerhalb unserer Daten.)
+#                  2013 warm -> keine Unterscheidung innerhalb unserer Daten.)
 read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
   hgt <- read_csv(path, show_col_types = FALSE) %>%
     transmute(date = make_date(Jahr, Monat, 1), hgt = as.numeric(HGT)) %>%
@@ -115,10 +115,10 @@ read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
     quantile(c(1/3, 2/3))
 
   seasons <- seasons %>%
-    mutate(winter_type = case_when(season_hgt >= cuts[2] ~ "kalt",
+    mutate(winter_type = case_when(season_hgt >= cuts[2] ~ "cold",
                                    season_hgt <= cuts[1] ~ "warm",
                                    TRUE                  ~ "normal"),
-           winter_type = factor(winter_type, levels = c("warm", "normal", "kalt")))
+           winter_type = factor(winter_type, levels = c("warm", "normal", "cold")))
 
   hgt %>%
     left_join(select(seasons, season, season_hgt, winter_type), by = "season") %>%
@@ -143,8 +143,8 @@ prepare_data <- function() {
     mutate(year  = year(date),
            month = month(date),
            war   = as.integer(date >= WAR_START),
-           period = factor(if_else(war == 1, "Krieg (ab 03/2022)", "Vorkrieg"),
-                           levels = c("Vorkrieg", "Krieg (ab 03/2022)")))
+           period = factor(if_else(war == 1, "war (from 03/2022)", "pre-war"),
+                           levels = c("pre-war", "war (from 03/2022)")))
 
   for (f in FUELS) {
     ch_col <- paste0("ch_", f); eu_col <- paste0("eu_", f)
