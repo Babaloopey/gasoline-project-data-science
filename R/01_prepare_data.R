@@ -1,32 +1,20 @@
-# =============================================================================
-# 01_prepare_data.R
-# Liest alle Rohdaten ein und baut EINEN monatlichen Datensatz für EDA,
-# Modellierung und Shiny-App.
-#
-# Verwendung:
-#   source("R/01_prepare_data.R")    # stellt prepare_data() bereit
-#   df <- prepare_data()             # tibble, eine Zeile pro Monat
-#   Rscript R/01_prepare_data.R      # schreibt data/monthly.csv
-#
-# Pfade sind relativ zum Repo-Root (dort muss das Working Directory liegen).
-# =============================================================================
-
 suppressPackageStartupMessages({
   library(tidyverse)
   library(lubridate)
   library(readxl)
 })
 
-# ---- Parameter --------------------------------------------------------------
-
-PERIOD_START <- as.Date("2005-01-01")   # EU Weekly Oil Bulletin beginnt 2005
-WAR_START    <- as.Date("2022-03-01")   # erster voller Monat nach dem 24.02.2022
-INDEX_BASE   <- 2019                    # Index = 100 im Jahresmittel 2019 (Vorkriegsbasis)
-NORM_YEARS   <- 1991:2020               # Klimanormperiode für Heizgradtage
+# The EU Weekly Oil Bulletin starts in 2005.
+PERIOD_START <- as.Date("2005-01-01")
+# First full month after the invasion on 2022-02-24.
+WAR_START    <- as.Date("2022-03-01")
+# Last pre-war year, so indices compare against a pre-war baseline.
+INDEX_BASE   <- 2019
+NORM_YEARS   <- 1991:2020
 
 FUELS <- c("benzin", "diesel", "heizoel")
 
-# Excel-Datum: kann als Date, Zahl (Excel-Seriennummer) oder Text ankommen
+# Depending on the cell, readxl returns a date, an Excel serial number or text.
 parse_excel_date <- function(x) {
   if (inherits(x, c("POSIXt", "Date"))) return(as.Date(x))
   num <- suppressWarnings(as.numeric(x))
@@ -38,8 +26,6 @@ parse_excel_date <- function(x) {
 
 to_num <- function(x) as.numeric(str_remove_all(as.character(x), "'"))
 
-# ---- 1. Schweiz: LIK-Durchschnittspreise (BFS) --------------------------------
-# Spalten: Monat | Bleifrei 95 (CHF/l) | Diesel (CHF/l) | Heizöl 3'001-6'000 l (CHF/100 l)
 read_ch <- function(path = "Landesindex CHF Benzin95 und Diesel.xlsx") {
   read_excel(path) %>%
     select(raw_date = 1, ch_benzin = 2, ch_diesel = 3, ch_heizoel_100l = 4) %>%
@@ -50,13 +36,13 @@ read_ch <- function(path = "Landesindex CHF Benzin95 und Diesel.xlsx") {
     select(date, ch_benzin, ch_diesel, ch_heizoel)
 }
 
-# ---- 2. EU: Weekly Oil Bulletin (EUR/1000 l, wöchentlich -> Monatsmittel) ----
 read_eu <- function(path = "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx") {
   read_excel(path) %>%
     select(raw_date = 1, eu_benzin = 2, eu_diesel = 3, eu_heizoel = 4) %>%
     mutate(date = floor_date(parse_excel_date(raw_date), "month")) %>%
     filter(!is.na(date)) %>%
-    mutate(across(starts_with("eu_"), ~ to_num(.x) / 1000)) %>%   # -> EUR/l
+    # The bulletin reports EUR per 1000 l.
+    mutate(across(starts_with("eu_"), ~ to_num(.x) / 1000)) %>%
     group_by(date) %>%
     summarise(n_weeks = n(),
               across(starts_with("eu_"), ~ mean(.x, na.rm = TRUE)),
@@ -64,7 +50,6 @@ read_eu <- function(path = "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx") 
     mutate(across(starts_with("eu_"), ~ if_else(is.nan(.x), NA_real_, .x)))
 }
 
-# ---- 3. Wechselkurs EUR/CHF (SNB, Monatsmittel, CHF pro 1 EUR) ---------------
 read_fx <- function(path = "Euro Exchange.xlsx") {
   read_excel(path, col_types = "text") %>%
     select(month = 1, eur_chf = 2) %>%
@@ -74,15 +59,6 @@ read_fx <- function(path = "Euro Exchange.xlsx") {
     select(date, eur_chf)
 }
 
-# ---- 4. Heizgradtage (BFE) -----------------------------------------------------
-# Neben dem Rohwert:
-#   hgt_norm     = Mittel desselben Kalendermonats 1991-2020
-#   hgt_anom     = Abweichung vom Normwert (positiv = kälter als normal)
-#   season       = Heizsaison Okt-Apr, z.B. "2021/22" (Mai-Sep = NA)
-#   winter_type  = cold / normal / warm: Saisonsumme HGT im Vergleich zu den
-#                  Terzilen der Saisonsummen im Analysezeitraum. (Gegenüber
-#                  1991-2020 wären wegen der Erwärmung fast alle Winter seit
-#                  2013 warm -> keine Unterscheidung innerhalb unserer Daten.)
 read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
   hgt <- read_csv(path, show_col_types = FALSE) %>%
     transmute(date = make_date(Jahr, Monat, 1), hgt = as.numeric(HGT)) %>%
@@ -107,8 +83,10 @@ read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
     filter(!is.na(season)) %>%
     group_by(season, season_start) %>%
     summarise(season_hgt = sum(hgt), n_months = n(), .groups = "drop") %>%
-    filter(n_months == 7)                    # nur vollständige Saisons
+    filter(n_months == 7)
 
+  # Terciles within the analysis period, not against the 1991-2020 norm:
+  # due to warming almost every winter since 2013 would count as warm.
   cuts <- seasons %>%
     filter(season_start >= year(PERIOD_START)) %>%
     pull(season_hgt) %>%
@@ -125,7 +103,6 @@ read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
     select(date, hgt, hgt_norm, hgt_anom, season, season_hgt, winter_type)
 }
 
-# ---- 5. Zusammenführen + abgeleitete Variablen --------------------------------
 prepare_data <- function() {
   ch  <- read_ch()
   eu  <- read_eu()
@@ -150,15 +127,13 @@ prepare_data <- function() {
     ch_col <- paste0("ch_", f); eu_col <- paste0("eu_", f)
     df <- df %>%
       mutate(
-        # EU-Preis in CHF umgerechnet
         "eu_{f}_chf" := .data[[eu_col]] * eur_chf,
-        # Preisdifferenz CH - EU (beide in CHF/l)
         "gap_{f}"    := .data[[ch_col]] - .data[[eu_col]] * eur_chf,
-        # Index 2019 = 100 (macht unterschiedlich besteuerte Reihen vergleichbar)
         "idx_ch_{f}" := 100 * .data[[ch_col]] / mean(.data[[ch_col]][year == INDEX_BASE], na.rm = TRUE),
         "idx_eu_{f}" := 100 * (.data[[eu_col]] * eur_chf) /
                          mean((.data[[eu_col]] * eur_chf)[year == INDEX_BASE], na.rm = TRUE),
-        # monatliche Veränderung in % (Log-Differenz * 100)
+        # Log differences, so that the EU change in CHF splits exactly into
+        # EUR price change + exchange-rate change (used in model M2).
         "d_ch_{f}"   := 100 * (log(.data[[ch_col]]) - log(lag(.data[[ch_col]]))),
         "d_eu_{f}"   := 100 * (log(.data[[eu_col]] * eur_chf) - log(lag(.data[[eu_col]] * eur_chf)))
       )
@@ -169,17 +144,16 @@ prepare_data <- function() {
     relocate(date, year, month, war, period)
 }
 
-# ---- Als Skript ausgeführt: CSV schreiben + kurzer Check --------------------
 if (sys.nframe() == 0) {
   df <- prepare_data()
   dir.create("data", showWarnings = FALSE)
   write_csv(df, "data/monthly.csv")
 
-  cat(sprintf("data/monthly.csv: %d Monate (%s bis %s), %d Spalten\n",
+  cat(sprintf("data/monthly.csv: %d months (%s to %s), %d columns\n",
               nrow(df), format(min(df$date), "%Y-%m"), format(max(df$date), "%Y-%m"), ncol(df)))
-  cat("\nFehlende Werte pro Spalte (nur > 0):\n")
+  cat("\nMissing values per column (only > 0):\n")
   na <- colSums(is.na(df)); print(na[na > 0])
-  cat("\nWinter-Klassifikation (Heizsaisons im Zeitraum):\n")
+  cat("\nWinter classification (heating seasons in period):\n")
   df %>% distinct(season, season_hgt, winter_type) %>% filter(!is.na(season)) %>%
     print(n = Inf)
 }

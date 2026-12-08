@@ -14,7 +14,7 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
                       fig.width = 9, fig.height = 4.5, dpi = 110)
-# Alle Pfade relativ zum Repo-Root
+# The data paths in 01_prepare_data.R are relative to the repo root.
 knitr::opts_knit$set(root.dir = normalizePath(".."))
 ```
 
@@ -27,7 +27,6 @@ df <- prepare_data()
 fuel_labels <- c(benzin = "Petrol 95", diesel = "Diesel", heizoel = "Heating oil")
 col_region  <- c("Switzerland" = "#d62728", "EU (in CHF)" = "#1f77b4")
 
-# Langformat: eine Zeile pro Monat und Treibstoff
 long <- map_dfr(FUELS, function(f) {
   df %>% transmute(
     date, year, month, period, war, hgt, hgt_anom, season, winter_type,
@@ -44,7 +43,6 @@ long <- map_dfr(FUELS, function(f) {
   )
 }) %>% mutate(fuel = factor(fuel, levels = fuel_labels))
 
-# Kriegsperiode grau hinterlegen
 war_shade <- function() {
   annotate("rect", xmin = WAR_START, xmax = max(df$date),
            ymin = -Inf, ymax = Inf, fill = "grey50", alpha = 0.10)
@@ -167,8 +165,7 @@ win %>%
 ```
 
 ```{r h1-test}
-# Welch-t-Test als einfache Orientierung. Achtung: Monatswerte sind
-# autokorreliert, die p-Werte sind deshalb zu optimistisch.
+# Only a rough guide: monthly values are autocorrelated, so these p-values are too optimistic.
 win %>%
   group_by(fuel) %>%
   summarise(t_test_p = t.test(ch ~ window)$p.value,

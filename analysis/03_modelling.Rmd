@@ -14,6 +14,7 @@ output:
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
                       fig.width = 9, fig.height = 4.5, dpi = 110)
+# The data paths in 01_prepare_data.R are relative to the repo root.
 knitr::opts_knit$set(root.dir = normalizePath(".."))
 ```
 
@@ -26,17 +27,15 @@ library(sandwich)
 
 df <- prepare_data()
 
-MAXLAG      <- 6                         # maximal betrachtete Verzögerung (Monate)
-K_MAIN      <- 1                         # gewählte Lag-Länge (siehe Abschnitt 3)
-SHOCK_2026  <- as.Date("2026-03-01")     # Beginn des zweiten Preisschocks
-TRAIN_END   <- as.Date("2021-12-01")     # letzter Monat der Trainingsdaten (Vorkrieg)
+MAXLAG      <- 6
+# Chosen in the section "How many lags?".
+K_MAIN      <- 1
+SHOCK_2026  <- as.Date("2026-03-01")
+TRAIN_END   <- as.Date("2021-12-01")
 
 fuel_labels <- c(benzin = "Petrol 95", diesel = "Diesel", heizoel = "Heating oil")
 
-# Langformat mit monatlichen %-Veränderungen:
-#   d_ch  Schweizer Preis            d_eu  EU-Preis in CHF
-#   d_eur EU-Preis in EUR            d_fx  Wechselkurs EUR/CHF
-#   (d_eu = d_eur + d_fx, da Log-Differenzen)
+# d_eu = d_eur + d_fx holds exactly because all changes are log differences.
 long <- map_dfr(FUELS, function(f) {
   eu_col <- paste0("eu_", f)
   df %>% transmute(
@@ -57,18 +56,16 @@ for (v in c("d_eu", "d_eur", "d_fx")) for (k in 1:MAXLAG) {
 }
 long <- ungroup(long)
 
-# Gleiche Stichprobe für alle Modelle: erste MAXLAG+1 Monate fallen weg
+# Drop the first MAXLAG + 1 months for every model, not just the long-lag ones,
+# so all models are fitted on the same sample and stay comparable.
 est <- long %>% filter(date >= PERIOD_START %m+% months(MAXLAG + 1))
 
-# ---- Hilfsfunktionen ---------------------------------------------------------
 lag_terms <- function(v, K) c(v, if (K > 0) paste0(v, "_l", 1:K))
 fit_lm    <- function(data, rhs) lm(reformulate(rhs, "d_ch"), data = data)
-# Newey-West-Standardfehler: robust gegen Autokorrelation und Heteroskedastizität
 nw        <- function(m) NeweyWest(m, lag = 3, prewhite = FALSE)
 tidy_nw   <- function(m) tidy(coeftest(m, vcov. = nw(m)))
 
-# Summe von Koeffizienten (z.B. kumulierte Weitergabe über alle Lags) mit NW-SE.
-# weights: benannter Vektor, z.B. c(d_eu = 1, d_eu_l1 = 1)
+# weights is a named vector, e.g. c(d_eu = 1, d_eu_l1 = 1) for the cumulative pass-through.
 lin_comb <- function(m, weights) {
   a <- setNames(rep(0, length(coef(m))), names(coef(m)))
   a[names(weights)] <- weights
@@ -235,8 +232,8 @@ est_m4   <- est %>% filter(date < SHOCK_2026)
 by_fuel4 <- split(est_m4, est_m4$fuel)
 int_terms <- paste0(rhs_m1, ":war")
 
-m4_r <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war"))               # nur Niveau-Verschiebung
-m4   <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war", int_terms))    # mit Interaktionen
+m4_r <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war"))
+m4   <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war", int_terms))
 
 m4_tab <- map_dfr(names(by_fuel4), function(fu) {
   m <- m4[[fu]]
@@ -276,7 +273,7 @@ oos <- map_dfr(names(by_fuel), function(fu) {
   d     <- by_fuel[[fu]]
   train <- d %>% filter(date <= TRAIN_END)
   test  <- d %>% filter(date >  TRAIN_END)
-  p0    <- train$ch[nrow(train)]                     # letzter bekannter Preis
+  p0    <- train$ch[nrow(train)]
   mA <- fit_lm(train, rhs_m1)
   mB <- fit_lm(train, rhs_m2)
   test %>% mutate(
