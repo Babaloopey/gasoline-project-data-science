@@ -101,6 +101,19 @@ m2_results <- function(est, K) {
   }, .id = "fuel")
 }
 
+# M1 plus heating-degree-day anomaly and calendar month, compared with M1 (F-test).
+m3_results <- function(est, K) {
+  rhs <- lag_terms("d_eu", K)
+  map_dfr(split_by_fuel(est), function(d) {
+    m_r <- fit_lm(d, rhs)
+    m   <- fit_lm(d, c(rhs, "hgt_anom", "factor(month)"))
+    lin_comb(m, c(hgt_anom = 100)) %>%
+      mutate(adj_R2_m1 = summary(m_r)$adj.r.squared,
+             adj_R2_m3 = summary(m)$adj.r.squared,
+             p_f = anova(m_r, m)$`Pr(>F)`[2])
+  }, .id = "fuel")
+}
+
 m4_results <- function(est, K, exclude_shock = TRUE) {
   d   <- if (exclude_shock) filter(est, date < SHOCK_2026) else est
   rhs <- lag_terms("d_eu", K)

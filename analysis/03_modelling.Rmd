@@ -50,6 +50,8 @@ The EDA showed that Swiss and EU price levels share long trends, which makes cor
 | M4 | H1/H6: Is the pattern different after February 2022? | M1 interacted with the war dummy |
 | Out-of-sample | Do pre-war relationships predict war-period prices? | M1/M2 trained on 2005–2021 |
 
+"EU" means the **euro-area average** (countries that use the euro), as in the EDA. All prices include taxes, because that is what the end customer pays.
+
 The estimation sample is `r format(min(est$date), "%Y-%m")` to `r format(max(est$date), "%Y-%m")` (`r nrow(by_fuel[[1]])` months per fuel). Because monthly price changes are autocorrelated, all standard errors are **Newey-West** (HAC) standard errors.
 
 **Reading the coefficients.** A coefficient of 0.5 on the EU change means: if the EU price rises by 1 %, the Swiss price rises by 0.5 % in the same month. The *cumulative pass-through* is the sum over all lags – the total share of an EU price change that ends up in Swiss prices. A value below 1 is expected because Swiss prices contain a fixed per-litre tax that does not move with the oil price.
@@ -89,6 +91,8 @@ lag_sel %>%
             `adj R² K=6` = adj_R2[K == MAXLAG]) %>%
   kable(digits = 3)
 ```
+
+One lag captures nearly all of the effect; more lags barely improve the model. We therefore use one lag for all fuels, which also keeps the models easy to interpret.
 
 ## Lag coefficients
 
@@ -147,18 +151,9 @@ m2_long %>%
 M1 is extended by the heating-degree-day anomaly (positive = colder than normal) and calendar-month dummies (seasonal pattern). An F-test compares M3 with M1. Petrol and diesel serve as comparison: they are not used for heating, so a weather effect should show up – if at all – only for heating oil.
 
 ```{r m3}
-rhs_m3 <- c(rhs_m1, "hgt_anom", "factor(month)")
-m3 <- map(by_fuel, fit_lm, rhs = rhs_m3)
-
-map_dfr(names(by_fuel), function(fu) {
-  hg <- tidy_nw(m3[[fu]]) %>% filter(term == "hgt_anom")
-  tibble(fuel = fu,
-         `coef HGT anomaly (per 100 HGT)` = 100 * hg$estimate,
-         `p HGT` = hg$p.value,
-         `adj R² M1` = summary(m1[[fu]])$adj.r.squared,
-         `adj R² M3` = summary(m3[[fu]])$adj.r.squared,
-         `p F-test M3 vs M1` = anova(m1[[fu]], m3[[fu]])$`Pr(>F)`[2])
-}) %>%
+m3_results(est, K_MAIN) %>%
+  select(fuel, `coef HGT anomaly (per 100 HGT)` = estimate, `p HGT` = p,
+         `adj R² M1` = adj_R2_m1, `adj R² M3` = adj_R2_m3, `p F-test M3 vs M1` = p_f) %>%
   kable(digits = 3, caption = "M3: does weather/seasonality improve the model?")
 ```
 
@@ -243,6 +238,45 @@ kable(oos_tab, digits = 3,
       caption = "Prediction error of monthly changes (RMSE, %-points) and mean deviation of the predicted price level")
 ```
 
+```{r oos-2022}
+oos_2022 <- oos %>%
+  rename(m1 = `Model M1 (EU price in CHF)`, m2 = `Model M2 (EUR price + FX split)`) %>%
+  group_by(fuel) %>%
+  summarise(
+    `M1, mean 06–08/2022` = mean((ch - m1)[year == 2022 & month %in% 6:8]),
+    `M2, mean 06–08/2022` = mean((ch - m2)[year == 2022 & month %in% 6:8]),
+    `M1, largest month`   = max((ch - m1)[year == 2022]),
+    `in month`            = format(date[year == 2022][which.max((ch - m1)[year == 2022])], "%m/%Y")
+  )
+kable(oos_2022, digits = 2, caption = "Actual minus predicted price in 2022 (CHF/l)")
+```
+
+# Comparison with a non-parametric model
+
+Linear regression is a parametric model: it assumes a fixed form of the relationship. As a check, we compare M1 with a **decision tree**, which makes no such assumption, and with a simple **baseline** that always predicts the average change. All models use the same predictors, training data (up to `r format(TRAIN_END, "%m/%Y")`) and test data (afterwards).
+
+```{r tree}
+library(rpart)
+
+tree_tab <- map_dfr(by_fuel, function(d) {
+  train <- filter(d, date <= TRAIN_END)
+  test  <- filter(d, date >  TRAIN_END)
+  rmse  <- function(pred) sqrt(mean((test$d_ch - pred)^2))
+
+  # Pruned to the size with the lowest cross-validation error to avoid overfitting.
+  set.seed(1)
+  tree <- rpart(reformulate(rhs_m1, "d_ch"), data = train)
+  cp   <- tree$cptable[which.min(tree$cptable[, "xerror"]), "CP"]
+
+  tibble(Baseline            = rmse(mean(train$d_ch)),
+         `Decision tree`     = rmse(predict(prune(tree, cp = cp), test)),
+         `Linear model (M1)` = rmse(predict(fit_lm(train, rhs_m1), test)))
+}, .id = "fuel")
+kable(tree_tab, digits = 2, caption = "Test error of monthly changes (RMSE, %-points; lower = better)")
+```
+
+The linear model has the lowest test error for all three fuels. This fits the theory: the relationship is close to linear and the dataset is small, so the more flexible model has no advantage. The linear model is also easier to interpret.
+
 # Model diagnostics
 
 ```{r diagnostics}
@@ -281,6 +315,7 @@ map_dfr(m1, function(m) tibble(resid = residuals(m)), .id = "fuel") %>%
 
 ```{r summary-numbers, include=FALSE}
 g <- function(tab, fu, col) tab[[col]][tab$fuel == fu]
+m4_incl_2026 <- m4_results(est, K_MAIN, exclude_shock = FALSE) %>% distinct(fuel, p_interaction)
 f2 <- function(x) formatC(x, format = "f", digits = 2)
 ```
 
@@ -288,21 +323,23 @@ f2 <- function(x) formatC(x, format = "f", digits = 2)
 
 **H3 – Time lag: supported, but short.** Adding the previous month's EU change clearly improves the model for petrol and diesel (adjusted R² from about 0.52 to over 0.71). For petrol and diesel only about half of the effect arrives in the same month, the rest one month later. Heating oil reacts faster (≈ `r round(100 * g(m1_cum, "Heating oil", "share in month 0"))` % in the same month). Lags beyond one month add almost nothing.
 
-**H5 – Exchange rate: supported, with incomplete pass-through.** Changes in the euro price of fuel are passed on almost completely (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through EUR price"))`), but exchange-rate changes only partly (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through FX"))`, diesel ≈ `r f2(g(m2_tab, "Diesel", "pass-through FX"))`); the difference is highly significant for petrol and diesel. In other words: when the franc gets stronger, Swiss fuel prices fall much less than the conversion would suggest. This explains the widening Swiss–EU price gap seen in the EDA, since the franc appreciated strongly after 2022. For heating oil the difference is smaller and not significant.
+**H5 – Exchange rate: supported, with incomplete pass-through.** Changes in the euro price of fuel are passed on almost completely (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through EUR price"))`), but exchange-rate changes only partly (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through FX"))`, diesel ≈ `r f2(g(m2_tab, "Diesel", "pass-through FX"))`); the difference is highly significant for petrol and diesel. One likely reason is that a large share of the price is tax, which does not change with the exchange rate. The result therefore does not prove that sellers kept the benefit of the strong franc. It does help to explain the widening Swiss–EU price gap seen in the EDA, since the franc appreciated strongly after 2022. For heating oil the difference is smaller and not significant.
 
 **H4 – Weather: not supported.** Neither the heating-degree-day anomaly nor calendar-month dummies improve the model for any fuel (all F-test p > 0.2), and heating oil shows no stronger weather effect than petrol. Prices are set on the European market; Swiss heating demand is too small to matter.
 
-**H1/H6 – Did the war change the pattern?** Swiss prices rose strongly after February 2022 (EDA), but the war dummy in M4 is close to zero and not significant: **the price increase is fully explained by the higher EU prices**, there is no additional Swiss-specific increase. For petrol and diesel the pass-through did not change significantly. For heating oil it was significantly *lower* during the war (`r f2(g(m4_tab, "Heating oil", "pass-through pre-war"))` → `r f2(g(m4_tab, "Heating oil", "pass-through war"))`, p = `r formatC(g(m4_tab, "Heating oil", "p (interactions = 0)"), format = "f", digits = 3)`): Swiss heating-oil prices followed the extreme EU swings of 2022 somewhat less than before.
+**H1/H6 – Did the war change the pattern?** Swiss prices rose strongly after February 2022 (EDA), but the war dummy in M4 is close to zero and not significant: **the price increase is fully explained by the higher EU prices**, there is no additional Swiss-specific increase. For petrol and diesel the pass-through did not change significantly. For heating oil it was significantly *lower* during the war (`r f2(g(m4_tab, "Heating oil", "pass-through pre-war"))` → `r f2(g(m4_tab, "Heating oil", "pass-through war"))`, p = `r formatC(g(m4_tab, "Heating oil", "p (interactions = 0)"), format = "f", digits = 3)`): Swiss heating-oil prices followed the extreme EU swings of 2022 somewhat less than before. This result is not robust: if the 2026 price shock is included, the change is no longer significant (p = `r f2(g(m4_incl_2026, "Heating oil", "p_interaction"))`).
 
-**Out-of-sample: the pre-war model predicts the war period well.** Trained only on 2005–2021 data and fed with actual EU prices and exchange rates, the model reproduces the Swiss price path through 2022–2026 with a mean deviation of only a few Rappen per litre (petrol: actual price `r f2(g(oos_tab, "Petrol 95", "actual − M1, war (CHF/l)"))` CHF/l above M1, `r f2(g(oos_tab, "Petrol 95", "actual − M2, war (CHF/l)"))` CHF/l above M2). The model that treats exchange-rate changes separately (M2) comes closer, again pointing to the incomplete pass-through of the strong franc. The largest deviations occur in summer 2022, when Swiss petrol and diesel were about 0.1–0.15 CHF/l above the prediction – the months in which several EU countries temporarily cut fuel taxes, which lowered the EU average but not Swiss import costs. Swiss heating oil, in contrast, reacted more slowly than predicted to the March 2022 spike. The second price shock of 2026 is also predicted well. Monthly prediction errors are larger than in training (higher volatility), but there is no systematic break.
+**Out-of-sample: the pre-war model predicts the war period well on average.** Trained only on 2005–2021 data and fed with actual EU prices and exchange rates, the model reproduces the Swiss price path through 2022–2026 with a mean deviation of only a few Rappen per litre (petrol: actual price `r f2(g(oos_tab, "Petrol 95", "actual − M1, war (CHF/l)"))` CHF/l above M1, `r f2(g(oos_tab, "Petrol 95", "actual − M2, war (CHF/l)"))` CHF/l above M2). For petrol and diesel, the model that treats exchange-rate changes separately (M2) comes closer to the price level, again pointing to the partial pass-through of exchange-rate changes. The largest deviations for petrol and diesel occur in summer 2022: from June to August, Swiss prices were on average `r f2(g(oos_2022, "Petrol 95", "M1, mean 06–08/2022"))` (petrol) and `r f2(g(oos_2022, "Diesel", "M1, mean 06–08/2022"))` CHF/l (diesel) above the M1 prediction, and up to `r f2(g(oos_2022, "Petrol 95", "M1, largest month"))` CHF/l for petrol in `r g(oos_2022, "Petrol 95", "in month")`. These are the months in which several EU countries temporarily cut fuel taxes, which lowered the EU average but not Swiss import costs. Swiss heating oil, in contrast, reacted more slowly than predicted to the March 2022 spike. The second price shock of 2026 is also predicted well. Monthly prediction errors are larger than in training (higher volatility), but there is no systematic break. Note that this is a what-if prediction and not a true forecast, because it uses the actual EU prices.
+
+**Model choice: the linear model is sufficient.** It predicts better than a decision tree and the baseline for all three fuels.
 
 ## The story in one paragraph
 
-Swiss fuel prices are essentially **imported**: about 80–90 % of every EU price change reaches Swiss pumps and heating-oil tanks within two months. The steep price increase after the Russian invasion was therefore not a Swiss phenomenon – a model trained only on pre-war data predicts it almost exactly. What did *not* fully reach Swiss consumers is the relief from the **strong franc**: exchange-rate gains are passed on at only about a third for petrol and diesel, which is why Swiss prices stayed higher relative to the EU after 2022. Weather and heating demand play no measurable role.
+Swiss fuel prices are essentially **imported**: roughly `r round(100 * min(m1_cum$estimate))`–`r round(100 * max(m1_cum$estimate))` % of an EU price change reaches Swiss pumps and heating-oil tanks within two months. The steep price increase after the Russian invasion was therefore not a Swiss phenomenon – a model trained only on pre-war data follows it to within a few Rappen per litre on average. **Exchange-rate changes** reach Swiss prices only partly (about a third for petrol and diesel), probably in large part because taxes do not change with the exchange rate. Weather and heating demand play no measurable role.
 
 ## Limitations
 
 - Monthly data and a short war period (`r sum(df$war)` months); the M4 interaction estimates have wide confidence intervals.
 - Regression shows association, not causation – the models do not isolate the war from other 2022 effects (post-COVID recovery, inflation).
-- EU prices are an EU-wide weighted average including national taxes; temporary tax cuts in some EU countries (2022) affect the EU series but not Swiss import costs.
+- "EU" prices are a euro-area weighted average including national taxes; temporary tax cuts in some EU countries (2022) affect the EU series but not Swiss import costs.
 - Residuals are autocorrelated and fat-tailed (see diagnostics); Newey-West standard errors address the first point.

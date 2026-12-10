@@ -23,7 +23,8 @@ data_ui <- sidebarLayout(
     sliderInput("date_range", "Select period:",
                 min = data_start, max = data_end,
                 value = c(as.Date("2019-01-01"), data_end),
-                timeFormat = "%m/%Y", step = 1)
+                timeFormat = "%m/%Y", step = 1),
+    helpText("EU = euro-area average (countries that use the euro). All prices include taxes.")
   ),
 
   mainPanel(
@@ -83,7 +84,8 @@ model_ui <- sidebarLayout(
   sidebarPanel(
     sliderInput("m_k", "Number of lags K (months):", min = 0, max = MAXLAG, value = 1, step = 1),
     helpText("K = 1 means: the Swiss price reacts to the EU change in the same month and in the previous month. ",
-             "By AIC, K = 1 is the best choice (see tab 'Lag selection')."),
+             "One lag captures nearly all of the effect; more lags barely improve the model."),
+    helpText("EU = euro-area average (countries that use the euro). All prices include taxes."),
     conditionalPanel(
       "input.model_tab == 'war'",
       checkboxInput("m4_excl", "Exclude the price shock from 03/2026", value = TRUE)
@@ -131,10 +133,19 @@ model_ui <- sidebarLayout(
       tabPanel("EUR price vs. exchange rate (M2)", value = "m2",
                br(),
                p("The EU price in CHF changes either because the price in euros changes or because the exchange ",
-                 "rate changes. If both are passed on equally, the points are at the same height."),
+                 "rate changes. If both are passed on equally, the points are at the same height. One likely reason for a ",
+                 "lower exchange-rate effect: a large share of the price is tax, which does not change with the exchange rate."),
                plotOutput("plot_m2"),
                uiOutput("text_m2"),
                tableOutput("table_m2")),
+
+      tabPanel("Weather (M3)", value = "weather",
+               br(),
+               p("Each point is one month. If cold weather raised prices, the points for heating oil would rise to the ",
+                 "right. Petrol and diesel are not used for heating and serve as a comparison."),
+               plotOutput("plot_m3"),
+               uiOutput("text_m3"),
+               tableOutput("table_m3")),
 
       tabPanel("Pre-war vs. war (M4)", value = "war",
                br(),
@@ -440,6 +451,39 @@ server <- function(input, output, session) {
     m2() %>%
       transmute(Fuel = fuel, Source = source, `Pass-through` = estimate,
                 `CI low` = ci_low, `CI high` = ci_high, `p (equal)` = p_equal, `R²` = R2)
+  }, digits = 3)
+
+  m3 <- reactive(m3_results(model_data, input$m_k))
+
+  output$plot_m3 <- renderPlot({
+    ggplot(model_data, aes(hgt_anom, d_ch)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_vline(xintercept = 0, color = "grey60") +
+      geom_point(color = "#1f77b4", alpha = 0.5) +
+      geom_smooth(method = "lm", formula = y ~ x, color = "#d62728") +
+      facet_wrap(~ fuel) +
+      labs(title = "Weather and Swiss price changes",
+           subtitle = "Red line = linear trend with 95 % confidence band",
+           x = "Heating degree days vs. 1991-2020 norm (right = colder)", y = "Monthly price change (%)") +
+      theme_minimal(base_size = 14)
+  })
+
+  output$text_m3 <- renderUI({
+    d <- m3()
+    tags$ul(lapply(seq_len(nrow(d)), function(i) {
+      r <- d[i, ]
+      tags$li(tags$b(r$fuel), ": weather and season ",
+              if (r$p_f < 0.05) "improve the model significantly" else "do not improve the model significantly",
+              " (p = ", num(r$p_f, 3), ").")
+    }))
+  })
+
+  output$table_m3 <- renderTable({
+    m3() %>%
+      transmute(Fuel = fuel, `Effect per 100 HDD (%)` = estimate,
+                `CI low` = ci_low, `CI high` = ci_high,
+                `adj. R² without weather` = adj_R2_m1, `adj. R² with weather` = adj_R2_m3,
+                `p (F-test)` = p_f)
   }, digits = 3)
 
   m4 <- reactive(m4_results(model_data, input$m_k, input$m4_excl))
