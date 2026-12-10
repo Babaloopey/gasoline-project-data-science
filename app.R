@@ -26,61 +26,42 @@ data_ui <- sidebarLayout(
     tabsetPanel(
       tabPanel("Petrol 95",
                br(),
-               plotOutput("plot_benzin"),
-               br(),
-               h4("Data table Petrol 95 (monthly)"),
-               tableOutput("table_benzin")),
+               plotOutput("plot_benzin")),
 
       tabPanel("Diesel",
                br(),
-               plotOutput("plot_diesel"),
-               br(),
-               h4("Data table Diesel (monthly)"),
-               tableOutput("table_diesel")),
+               plotOutput("plot_diesel")),
 
       tabPanel("Heating oil",
                br(),
                plotOutput("plot_heizoel"),
                br(),
-               h4("Data table Heating oil (monthly)"),
                p("Switzerland: CPI average price, purchase volume 3,001 - 6,000 l (CHF/100 l -> CHF/l). ",
-                 "EU: Weekly Oil Bulletin, heating gas oil (EUR/1000 l -> EUR/l)."),
-               tableOutput("table_heizoel")),
+                 "EU: Weekly Oil Bulletin, heating gas oil (EUR/1000 l -> EUR/l).")),
 
       tabPanel("Exchange rate EUR/CHF",
                br(),
                plotOutput("plot_fx"),
                br(),
-               h4("Data table exchange rate (monthly)"),
-               p("Monthly average: CHF per 1 EUR. Dashed line = 24.02.2022 (start of the war in Ukraine)."),
-               tableOutput("table_fx")),
+               p("Monthly average: CHF per 1 EUR. Dashed line = 24.02.2022 (start of the war in Ukraine).")),
 
       tabPanel("Petrol 95 in CHF",
                br(),
                plotOutput("plot_benzin_chf"),
                br(),
-               plotOutput("plot_benzin_diff"),
-               br(),
-               h4("Data table Petrol 95 with exchange rate (monthly)"),
-               tableOutput("table_benzin_chf")),
+               plotOutput("plot_benzin_diff")),
 
       tabPanel("Diesel in CHF",
                br(),
                plotOutput("plot_diesel_chf"),
                br(),
-               plotOutput("plot_diesel_diff"),
-               br(),
-               h4("Data table Diesel with exchange rate (monthly)"),
-               tableOutput("table_diesel_chf")),
+               plotOutput("plot_diesel_diff")),
 
       tabPanel("Heating oil in CHF",
                br(),
                plotOutput("plot_heizoel_chf"),
                br(),
-               plotOutput("plot_heizoel_diff"),
-               br(),
-               h4("Data table Heating oil with exchange rate (monthly)"),
-               tableOutput("table_heizoel_chf")),
+               plotOutput("plot_heizoel_diff")),
 
       tabPanel("Heating degree days",
                br(),
@@ -88,10 +69,8 @@ data_ui <- sidebarLayout(
                br(),
                plotOutput("plot_hgt_saison"),
                br(),
-               h4("Data table heating degree days (monthly)"),
                p("Heating degree days (HDD) Switzerland, weighted (SFOE). The colder the month, the higher the value. ",
-                 "Dashed line = 24.02.2022 (start of the war in Ukraine)."),
-               tableOutput("table_hgt"))
+                 "Dashed line = 24.02.2022 (start of the war in Ukraine)."))
     )
   )
 )
@@ -282,29 +261,6 @@ server <- function(input, output, session) {
       theme_minimal(base_size = 14)
   })
 
-  output$table_hgt <- renderTable({
-    filtered_hgt() %>%
-      arrange(desc(Date)) %>%
-      transmute(Month = format(Date, "%Y-%m"), `Heating degree days` = HGT)
-  }, digits = 1)
-
-  table_compare <- function(df) {
-    df %>%
-      arrange(desc(Date)) %>%
-      mutate(Date = format(Date, "%Y-%m"))
-  }
-
-  output$table_benzin  <- renderTable(table_compare(merged_benzin()), digits = 4)
-  output$table_diesel  <- renderTable(table_compare(merged_diesel()), digits = 4)
-  output$table_heizoel <- renderTable(table_compare(merged_heizoel()), digits = 4)
-
-  output$table_fx <- renderTable({
-    filtered_fx() %>%
-      arrange(desc(Date)) %>%
-      mutate(Date = format(Date, "%Y-%m")) %>%
-      rename(`CHF per EUR` = EUR_CHF)
-  }, digits = 4)
-
   # ---------------------------------------------------------------------------
   # EU prices converted from EUR to CHF with the monthly exchange rate
   # ---------------------------------------------------------------------------
@@ -367,29 +323,14 @@ server <- function(input, output, session) {
       theme(legend.position = "bottom")
   }
 
-  table_chf <- function(df) {
-    df %>%
-      arrange(desc(Date)) %>%
-      transmute(Month = format(Date, "%Y-%m"),
-                `Switzerland (CHF)` = Switzerland,
-                `EU (EUR)` = EU,
-                `CHF per EUR` = EUR_CHF,
-                `EU (CHF)` = EU_CHF,
-                `Diff. without conversion` = Diff_raw,
-                `Diff. with conversion` = Diff_conv)
-  }
-
   output$plot_benzin_chf  <- renderPlot(plot_chf(merged_benzin_chf(), "Petrol 95"))
   output$plot_benzin_diff <- renderPlot(plot_diff(merged_benzin_chf(), "Petrol 95"))
-  output$table_benzin_chf <- renderTable(table_chf(merged_benzin_chf()), digits = 4)
 
   output$plot_diesel_chf  <- renderPlot(plot_chf(merged_diesel_chf(), "Diesel"))
   output$plot_diesel_diff <- renderPlot(plot_diff(merged_diesel_chf(), "Diesel"))
-  output$table_diesel_chf <- renderTable(table_chf(merged_diesel_chf()), digits = 4)
 
   output$plot_heizoel_chf  <- renderPlot(plot_chf(merged_heizoel_chf(), "Heating oil"))
   output$plot_heizoel_diff <- renderPlot(plot_diff(merged_heizoel_chf(), "Heating oil"))
-  output$table_heizoel_chf <- renderTable(table_chf(merged_heizoel_chf()), digits = 4)
 
   # ---------------------------------------------------------------------------
   # Models
