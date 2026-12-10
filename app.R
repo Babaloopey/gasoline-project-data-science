@@ -7,7 +7,10 @@ source("R/01_prepare_data.R")
 source("R/02_models.R")
 
 # Fitted once at startup; the model tabs only refit on the prepared data.
-model_data   <- build_model_data(prepare_data())
+prepared     <- prepare_data()
+model_data   <- build_model_data(prepared)
+data_start   <- min(prepared$date)
+data_end     <- ceiling_date(max(prepared$date), "month") - 1
 lag_sel      <- lag_selection(model_data)
 model_months <- sort(unique(model_data$date))
 
@@ -17,7 +20,9 @@ data_ui <- sidebarLayout(
   sidebarPanel(
     dateRangeInput("date_range", "Select period:",
                    start = "2019-01-01",
-                   end = Sys.Date(),
+                   end = data_end,
+                   min = data_start,
+                   max = data_end,
                    format = "yyyy-mm-dd",
                    separator = " to ")
   ),
