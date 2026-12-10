@@ -10,7 +10,7 @@ source("R/02_models.R")
 prepared     <- prepare_data()
 model_data   <- build_model_data(prepared)
 data_start   <- min(prepared$date)
-data_end     <- ceiling_date(max(prepared$date), "month") - 1
+data_end     <- max(prepared$date)
 lag_sel      <- lag_selection(model_data)
 model_months <- sort(unique(model_data$date))
 
@@ -18,13 +18,12 @@ war_line <- as.Date("2022-02-24")
 
 data_ui <- sidebarLayout(
   sidebarPanel(
-    dateRangeInput("date_range", "Select period:",
-                   start = "2019-01-01",
-                   end = data_end,
-                   min = data_start,
-                   max = data_end,
-                   format = "yyyy-mm-dd",
-                   separator = " to ")
+    # A step of one day instead of ~31: fixed month-sized steps drift and skip
+    # months; the server rounds the selection down to whole months.
+    sliderInput("date_range", "Select period:",
+                min = data_start, max = data_end,
+                value = c(as.Date("2019-01-01"), data_end),
+                timeFormat = "%m/%Y", step = 1)
   ),
 
   mainPanel(
@@ -97,7 +96,7 @@ model_ui <- sidebarLayout(
       "input.model_tab == 'forecast'",
       sliderInput("oos_end", "Train until:",
                   min = as.Date("2010-01-01"), max = model_months[length(model_months) - 12],
-                  value = as.Date("2021-12-01"), timeFormat = "%m/%Y", step = 31)
+                  value = as.Date("2021-12-01"), timeFormat = "%m/%Y", step = 1)
     ),
     conditionalPanel(
       "input.model_tab == 'simulator'",
@@ -196,7 +195,8 @@ server <- function(input, output, session) {
   })
 
   in_range <- function(df) {
-    df %>% filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
+    months <- floor_date(as.Date(input$date_range), "month")
+    df %>% filter(Date >= months[1] & Date <= months[2])
   }
 
   filtered_hgt <- reactive(in_range(data_hgt()))
