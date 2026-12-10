@@ -1,0 +1,13 @@
+# R
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+
+# gerenderte Reports
+*.html
+*_files/
+*_cache/
+
+# Office-Lockfiles
+~$*

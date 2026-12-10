@@ -1,0 +1,388 @@
+---
+title: "Swiss fuel prices and the Russia-Ukraine war – Modelling"
+subtitle: "DASB HS2026 – Group 3"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.5, dpi = 110)
+# The data paths in 01_prepare_data.R are relative to the repo root.
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+```{r load}
+source("R/01_prepare_data.R")
+library(knitr)
+library(broom)
+library(lmtest)
+library(sandwich)
+
+df <- prepare_data()
+
+MAXLAG      <- 6
+# Chosen in the section "How many lags?".
+K_MAIN      <- 1
+SHOCK_2026  <- as.Date("2026-03-01")
+TRAIN_END   <- as.Date("2021-12-01")
+
+fuel_labels <- c(benzin = "Petrol 95", diesel = "Diesel", heizoel = "Heating oil")
+
+# d_eu = d_eur + d_fx holds exactly because all changes are log differences.
+long <- map_dfr(FUELS, function(f) {
+  eu_col <- paste0("eu_", f)
+  df %>% transmute(
+    date, year, month, war, hgt_anom,
+    fuel  = fuel_labels[[f]],
+    ch    = .data[[paste0("ch_", f)]],
+    d_ch  = .data[[paste0("d_ch_", f)]],
+    d_eu  = .data[[paste0("d_eu_", f)]],
+    d_eur = 100 * (log(.data[[eu_col]]) - log(dplyr::lag(.data[[eu_col]]))),
+    d_fx  = d_eur_chf
+  )
+}) %>%
+  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  group_by(fuel) %>% arrange(date, .by_group = TRUE)
+
+for (v in c("d_eu", "d_eur", "d_fx")) for (k in 1:MAXLAG) {
+  long <- long %>% mutate("{v}_l{k}" := dplyr::lag(.data[[v]], k))
+}
+long <- ungroup(long)
+
+# Drop the first MAXLAG + 1 months for every model, not just the long-lag ones,
+# so all models are fitted on the same sample and stay comparable.
+est <- long %>% filter(date >= PERIOD_START %m+% months(MAXLAG + 1))
+
+lag_terms <- function(v, K) c(v, if (K > 0) paste0(v, "_l", 1:K))
+fit_lm    <- function(data, rhs) lm(reformulate(rhs, "d_ch"), data = data)
+nw        <- function(m) NeweyWest(m, lag = 3, prewhite = FALSE)
+tidy_nw   <- function(m) tidy(coeftest(m, vcov. = nw(m)))
+
+# weights is a named vector, e.g. c(d_eu = 1, d_eu_l1 = 1) for the cumulative pass-through.
+lin_comb <- function(m, weights) {
+  a <- setNames(rep(0, length(coef(m))), names(coef(m)))
+  a[names(weights)] <- weights
+  est <- sum(a * coef(m))
+  se  <- sqrt(drop(t(a) %*% nw(m) %*% a))
+  tibble(estimate = est, se = se, ci_low = est - 1.96 * se, ci_high = est + 1.96 * se,
+         p = 2 * pnorm(-abs(est / se)))
+}
+ones <- function(terms) setNames(rep(1, length(terms)), terms)
+
+by_fuel <- split(est, est$fuel)
+
+theme_set(theme_minimal(base_size = 12) + theme(legend.position = "bottom"))
+```
+
+# Approach
+
+The EDA showed that Swiss and EU price levels share long trends, which makes correlations between **levels** misleading (spurious regression). All models therefore explain the **monthly % change of the Swiss price** (`d_ch`) for each fuel separately with linear regression:
+
+| Model | Question | Explanatory variables |
+|---|---|---|
+| M0 | H2: Do EU price changes carry over to Switzerland? | EU change (CHF), same month |
+| M1 | H3: With which delay? | EU change, current month and `r K_MAIN` previous months |
+| M2 | H5: Are EUR price changes and exchange-rate changes passed on equally? | EU change in EUR and EUR/CHF change, each with lags |
+| M3 | H4: Does the weather add anything? | M1 + heating-degree-day anomaly + calendar month |
+| M4 | H1/H6: Is the pattern different after February 2022? | M1 interacted with the war dummy |
+| Out-of-sample | Do pre-war relationships predict war-period prices? | M1/M2 trained on 2005–2021 |
+
+The estimation sample is `r format(min(est$date), "%Y-%m")` to `r format(max(est$date), "%Y-%m")` (`r nrow(by_fuel[[1]])` months per fuel). Because monthly price changes are autocorrelated, all standard errors are **Newey-West** (HAC) standard errors.
+
+**Reading the coefficients.** A coefficient of 0.5 on the EU change means: if the EU price rises by 1 %, the Swiss price rises by 0.5 % in the same month. The *cumulative pass-through* is the sum over all lags – the total share of an EU price change that ends up in Swiss prices. A value below 1 is expected because Swiss prices contain a fixed per-litre tax that does not move with the oil price.
+
+# M0 – Same-month relationship (H2)
+
+```{r m0}
+m0 <- map(by_fuel, fit_lm, rhs = "d_eu")
+
+map_dfr(m0, function(m) {
+  t <- tidy_nw(m) %>% filter(term == "d_eu")
+  tibble(beta = t$estimate, se = t$std.error, p = t$p.value,
+         R2 = summary(m)$r.squared, n = nobs(m))
+}, .id = "fuel") %>%
+  kable(digits = 3, caption = "M0: d_ch ~ d_eu (Newey-West SE)")
+```
+
+# M1 – Distributed lags (H3)
+
+## How many lags?
+
+We fit the model with 0 to `r MAXLAG` lags on the same sample and compare AIC (lower = better) and adjusted R².
+
+```{r lag-selection}
+lag_sel <- map_dfr(names(by_fuel), function(fu) {
+  map_dfr(0:MAXLAG, function(K) {
+    m <- fit_lm(by_fuel[[fu]], lag_terms("d_eu", K))
+    tibble(fuel = fu, K = K, AIC = AIC(m), adj_R2 = summary(m)$adj.r.squared)
+  })
+})
+
+lag_sel %>%
+  select(fuel, K, AIC) %>%
+  pivot_wider(names_from = K, values_from = AIC, names_prefix = "K=") %>%
+  kable(digits = 1, caption = "AIC by number of lags K")
+
+lag_sel %>%
+  group_by(fuel) %>%
+  summarise(`best K (AIC)` = K[which.min(AIC)],
+            `adj R² K=0` = adj_R2[K == 0],
+            `adj R² K=K_MAIN` = adj_R2[K == K_MAIN],
+            `adj R² K=6` = adj_R2[K == MAXLAG]) %>%
+  kable(digits = 3)
+```
+
+## Lag coefficients
+
+```{r m1}
+rhs_m1 <- lag_terms("d_eu", K_MAIN)
+m1 <- map(by_fuel, fit_lm, rhs = rhs_m1)
+
+m1_coef <- map_dfr(m1, tidy_nw, .id = "fuel") %>%
+  filter(term != "(Intercept)") %>%
+  mutate(lag = as.integer(str_extract(term, "\\d+$")) %>% replace_na(0L),
+         fuel = factor(fuel, levels = fuel_labels))
+
+ggplot(m1_coef, aes(factor(lag), estimate)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_col(fill = "#1f77b4", alpha = 0.8) +
+  geom_errorbar(aes(ymin = estimate - 1.96 * std.error, ymax = estimate + 1.96 * std.error), width = 0.2) +
+  facet_wrap(~ fuel) +
+  labs(title = "M1: Effect of a 1 % EU price change on the Swiss price change",
+       subtitle = "By delay in months, with 95 % confidence interval (Newey-West)",
+       x = "Lag (months)", y = "Coefficient")
+```
+
+```{r m1-cum}
+m1_cum <- map_dfr(m1, function(m) {
+  bind_cols(lin_comb(m, ones(rhs_m1)),
+            tibble(`share in month 0` = coef(m)["d_eu"] / sum(coef(m)[rhs_m1]),
+                   R2 = summary(m)$r.squared))
+}, .id = "fuel")
+kable(m1_cum, digits = 3, caption = "M1: cumulative pass-through (sum of lag 0 to K)")
+```
+
+# M2 – EUR price vs. exchange rate (H5)
+
+The EU price in CHF changes for two reasons: the EU price in euros moves, or the exchange rate moves. If Swiss prices react equally to both, the two cumulative pass-through values should be the same.
+
+```{r m2}
+rhs_m2 <- c(lag_terms("d_eur", K_MAIN), lag_terms("d_fx", K_MAIN))
+m2 <- map(by_fuel, fit_lm, rhs = rhs_m2)
+
+m2_tab <- map_dfr(m2, function(m) {
+  eur  <- lin_comb(m, ones(lag_terms("d_eur", K_MAIN)))
+  fx   <- lin_comb(m, ones(lag_terms("d_fx", K_MAIN)))
+  diff <- lin_comb(m, c(ones(lag_terms("d_eur", K_MAIN)), -ones(lag_terms("d_fx", K_MAIN))))
+  tibble(`pass-through EUR price` = eur$estimate, `se EUR` = eur$se,
+         `pass-through FX` = fx$estimate, `se FX` = fx$se,
+         `difference` = diff$estimate, `p (equal)` = diff$p,
+         R2 = summary(m)$r.squared)
+}, .id = "fuel")
+kable(m2_tab, digits = 3, caption = "M2: cumulative pass-through of EUR price changes vs. exchange-rate changes")
+```
+
+```{r m2-plot, fig.height=3.5}
+map_dfr(m2, function(m) bind_rows(
+  lin_comb(m, ones(lag_terms("d_eur", K_MAIN))) %>% mutate(source = "EU price in EUR"),
+  lin_comb(m, ones(lag_terms("d_fx",  K_MAIN))) %>% mutate(source = "EUR/CHF exchange rate")
+), .id = "fuel") %>%
+  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  ggplot(aes(fuel, estimate, colour = source)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4)) +
+  scale_colour_manual(values = c("#1f77b4", "#ff7f0e")) +
+  labs(title = "M2: Cumulative pass-through by source of the price change",
+       subtitle = "95 % confidence intervals (Newey-West)", x = NULL, y = "Pass-through", colour = NULL)
+```
+
+# M3 – Weather and seasonality (H4)
+
+M1 is extended by the heating-degree-day anomaly (positive = colder than normal) and calendar-month dummies (seasonal pattern). An F-test compares M3 with M1. Petrol and diesel serve as comparison: they are not used for heating, so a weather effect should show up – if at all – only for heating oil.
+
+```{r m3}
+rhs_m3 <- c(rhs_m1, "hgt_anom", "factor(month)")
+m3 <- map(by_fuel, fit_lm, rhs = rhs_m3)
+
+map_dfr(names(by_fuel), function(fu) {
+  hg <- tidy_nw(m3[[fu]]) %>% filter(term == "hgt_anom")
+  tibble(fuel = fu,
+         `coef HGT anomaly (per 100 HGT)` = 100 * hg$estimate,
+         `p HGT` = hg$p.value,
+         `adj R² M1` = summary(m1[[fu]])$adj.r.squared,
+         `adj R² M3` = summary(m3[[fu]])$adj.r.squared,
+         `p F-test M3 vs M1` = anova(m1[[fu]], m3[[fu]])$`Pr(>F)`[2])
+}) %>%
+  kable(digits = 3, caption = "M3: does weather/seasonality improve the model?")
+```
+
+# M4 – Different pattern after February 2022? (H1, H6)
+
+M1 is interacted with the war dummy: the EU coefficients may differ before and after March 2022, and the war dummy itself captures an extra average monthly price increase. To keep the war period clean, the months of the second price shock from `r format(SHOCK_2026, "%m/%Y")` are excluded here (they are analysed out-of-sample in section 7).
+
+```{r m4}
+est_m4   <- est %>% filter(date < SHOCK_2026)
+by_fuel4 <- split(est_m4, est_m4$fuel)
+int_terms <- paste0(rhs_m1, ":war")
+
+m4_r <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war"))
+m4   <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war", int_terms))
+
+m4_tab <- map_dfr(names(by_fuel4), function(fu) {
+  m <- m4[[fu]]
+  pre <- lin_comb(m, ones(rhs_m1))
+  war <- lin_comb(m, c(ones(rhs_m1), ones(int_terms)))
+  wd  <- tidy_nw(m4_r[[fu]]) %>% filter(term == "war")
+  tibble(fuel = fu,
+         `pass-through pre-war` = pre$estimate,
+         `pass-through war` = war$estimate,
+         `p (interactions = 0)` = waldtest(m4_r[[fu]], m, vcov = nw)$`Pr(>F)`[2],
+         `war dummy (%/month)` = wd$estimate,
+         `p war dummy` = wd$p.value)
+})
+kable(m4_tab, digits = 3,
+      caption = "M4: cumulative pass-through before vs. during the war, and extra monthly drift in the war period")
+```
+
+```{r m4-plot, fig.height=3.5}
+map_dfr(names(by_fuel4), function(fu) bind_rows(
+  lin_comb(m4[[fu]], ones(rhs_m1)) %>% mutate(period = "pre-war"),
+  lin_comb(m4[[fu]], c(ones(rhs_m1), ones(int_terms))) %>% mutate(period = "war (03/2022–02/2026)")
+) %>% mutate(fuel = fu)) %>%
+  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  ggplot(aes(fuel, estimate, colour = period)) +
+  geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4)) +
+  scale_colour_manual(values = c("grey40", "#d62728")) +
+  labs(title = "M4: Cumulative pass-through of EU price changes, before vs. during the war",
+       x = NULL, y = "Pass-through", colour = NULL)
+```
+
+# Out-of-sample test: do pre-war relationships predict war-period prices?
+
+We train M1 (EU price in CHF) and M2 (EUR price and exchange rate separately) on **pre-war data only** (up to `r format(TRAIN_END, "%m/%Y")`), then use the actual EU prices and exchange rates from 2022 onwards to predict the Swiss monthly changes. Chaining the predicted changes from the last known price gives a predicted Swiss price **level**. If the actual Swiss price lies above the prediction, Swiss prices rose more (or fell less) than the pre-war pattern implies.
+
+```{r oos}
+oos <- map_dfr(names(by_fuel), function(fu) {
+  d     <- by_fuel[[fu]]
+  train <- d %>% filter(date <= TRAIN_END)
+  test  <- d %>% filter(date >  TRAIN_END)
+  p0    <- train$ch[nrow(train)]
+  mA <- fit_lm(train, rhs_m1)
+  mB <- fit_lm(train, rhs_m2)
+  test %>% mutate(
+    fuel = fu,
+    pred_d_A = predict(mA, newdata = test),
+    pred_d_B = predict(mB, newdata = test),
+    `Model M1 (EU price in CHF)`       = p0 * exp(cumsum(pred_d_A) / 100),
+    `Model M2 (EUR price + FX split)`  = p0 * exp(cumsum(pred_d_B) / 100),
+    rmse_train_A = sqrt(mean(residuals(mA)^2)),
+    rmse_train_B = sqrt(mean(residuals(mB)^2))
+  )
+}) %>% mutate(fuel = factor(fuel, levels = fuel_labels))
+
+oos %>%
+  select(date, fuel, Actual = ch, `Model M1 (EU price in CHF)`, `Model M2 (EUR price + FX split)`) %>%
+  pivot_longer(-c(date, fuel), names_to = "series", values_to = "price") %>%
+  ggplot(aes(date, price, colour = series, linetype = series)) +
+  annotate("rect", xmin = SHOCK_2026, xmax = max(oos$date), ymin = -Inf, ymax = Inf,
+           fill = "grey50", alpha = 0.10) +
+  geom_vline(xintercept = WAR_START, linetype = "dashed", colour = "grey40") +
+  geom_line(linewidth = 0.8) +
+  facet_wrap(~ fuel, ncol = 1, scales = "free_y") +
+  scale_colour_manual(values = c("black", "#1f77b4", "#ff7f0e")) +
+  scale_linetype_manual(values = c("solid", "dashed", "dashed")) +
+  labs(title = "Actual Swiss prices vs. prediction from the pre-war model",
+       subtitle = "Trained on 2005–2021; dashed line = invasion; shaded = 2026 price shock",
+       x = NULL, y = "CHF per litre", colour = NULL, linetype = NULL)
+```
+
+```{r oos-table}
+oos_tab <- oos %>%
+  mutate(window = case_when(date >= WAR_START & date < SHOCK_2026 ~ "war",
+                            date >= SHOCK_2026 ~ "2026",
+                            TRUE ~ NA_character_)) %>%
+  filter(!is.na(window)) %>%
+  group_by(fuel) %>%
+  summarise(
+    `RMSE train M1` = first(rmse_train_A),
+    `RMSE test M1`  = sqrt(mean((d_ch - pred_d_A)^2)),
+    `RMSE test M2`  = sqrt(mean((d_ch - pred_d_B)^2)),
+    `actual − M1, war (CHF/l)`  = mean((ch - `Model M1 (EU price in CHF)`)[window == "war"]),
+    `actual − M2, war (CHF/l)`  = mean((ch - `Model M2 (EUR price + FX split)`)[window == "war"]),
+    `actual − M1, 2026 (CHF/l)` = mean((ch - `Model M1 (EU price in CHF)`)[window == "2026"]),
+    `actual − M2, 2026 (CHF/l)` = mean((ch - `Model M2 (EUR price + FX split)`)[window == "2026"])
+  )
+kable(oos_tab, digits = 3,
+      caption = "Prediction error of monthly changes (RMSE, %-points) and mean deviation of the predicted price level")
+```
+
+# Model diagnostics
+
+```{r diagnostics}
+map_dfr(m1, function(m) {
+  tibble(`Breusch-Godfrey p (autocorr., 3 lags)` = bgtest(m, order = 3)$p.value,
+         `Breusch-Pagan p (heterosk.)` = bptest(m)$p.value,
+         `Shapiro-Wilk p (normality)` = shapiro.test(residuals(m))$p.value)
+}, .id = "fuel") %>%
+  kable(digits = 3, caption = "M1 residual tests (small p = assumption violated)")
+```
+
+```{r resid-plot, fig.height=5}
+map_dfr(m1, function(m) tibble(date = by_fuel[[1]]$date, fitted = fitted(m), resid = residuals(m)),
+        .id = "fuel") %>%
+  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  ggplot(aes(date, resid)) +
+  geom_hline(yintercept = 0, colour = "grey60") +
+  geom_line(colour = "#555555") +
+  geom_vline(xintercept = WAR_START, linetype = "dashed", colour = "grey40") +
+  facet_wrap(~ fuel, ncol = 1) +
+  labs(title = "M1 residuals over time", x = NULL, y = "Residual (%-points)")
+```
+
+```{r resid-qq, fig.height=3.5}
+map_dfr(m1, function(m) tibble(resid = residuals(m)), .id = "fuel") %>%
+  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  ggplot(aes(sample = resid)) +
+  stat_qq(alpha = 0.5) + stat_qq_line(colour = "#d62728") +
+  facet_wrap(~ fuel) +
+  labs(title = "M1 residuals: normal Q-Q plot", x = "Theoretical quantiles", y = "Residual")
+```
+
+**Interpretation.** The residuals are still autocorrelated and partly heteroskedastic (Breusch-Godfrey and Breusch-Pagan p < 0.05), which is exactly why all inference uses Newey-West standard errors instead of the default OLS standard errors. The residuals have heavier tails than a normal distribution (large errors in crisis months such as 2008, 2020 and 2022); with about 250 observations the coefficient estimates remain usable, but single extreme months have a strong influence. The residual plot shows larger errors after 2022 – the war period is harder to predict, but there is no systematic drift.
+
+# Summary
+
+```{r summary-numbers, include=FALSE}
+g <- function(tab, fu, col) tab[[col]][tab$fuel == fu]
+f2 <- function(x) formatC(x, format = "f", digits = 2)
+```
+
+**H2 – EU prices drive Swiss prices: strongly supported.** Already the same-month model explains about 50–65 % of the variance of Swiss monthly price changes. Including one lag, roughly `r f2(g(m1_cum, "Diesel", "estimate"))`–`r f2(g(m1_cum, "Petrol 95", "estimate"))` of an EU price change is passed on to Swiss prices (cumulative pass-through). A value below 1 is expected because part of the Swiss price is a fixed per-litre tax.
+
+**H3 – Time lag: supported, but short.** Adding the previous month's EU change clearly improves the model for petrol and diesel (adjusted R² from about 0.52 to over 0.71). For petrol and diesel only about half of the effect arrives in the same month, the rest one month later. Heating oil reacts faster (≈ `r round(100 * g(m1_cum, "Heating oil", "share in month 0"))` % in the same month). Lags beyond one month add almost nothing.
+
+**H5 – Exchange rate: supported, with incomplete pass-through.** Changes in the euro price of fuel are passed on almost completely (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through EUR price"))`), but exchange-rate changes only partly (petrol ≈ `r f2(g(m2_tab, "Petrol 95", "pass-through FX"))`, diesel ≈ `r f2(g(m2_tab, "Diesel", "pass-through FX"))`); the difference is highly significant for petrol and diesel. In other words: when the franc gets stronger, Swiss fuel prices fall much less than the conversion would suggest. This explains the widening Swiss–EU price gap seen in the EDA, since the franc appreciated strongly after 2022. For heating oil the difference is smaller and not significant.
+
+**H4 – Weather: not supported.** Neither the heating-degree-day anomaly nor calendar-month dummies improve the model for any fuel (all F-test p > 0.2), and heating oil shows no stronger weather effect than petrol. Prices are set on the European market; Swiss heating demand is too small to matter.
+
+**H1/H6 – Did the war change the pattern?** Swiss prices rose strongly after February 2022 (EDA), but the war dummy in M4 is close to zero and not significant: **the price increase is fully explained by the higher EU prices**, there is no additional Swiss-specific increase. For petrol and diesel the pass-through did not change significantly. For heating oil it was significantly *lower* during the war (`r f2(g(m4_tab, "Heating oil", "pass-through pre-war"))` → `r f2(g(m4_tab, "Heating oil", "pass-through war"))`, p = `r formatC(g(m4_tab, "Heating oil", "p (interactions = 0)"), format = "f", digits = 3)`): Swiss heating-oil prices followed the extreme EU swings of 2022 somewhat less than before.
+
+**Out-of-sample: the pre-war model predicts the war period well.** Trained only on 2005–2021 data and fed with actual EU prices and exchange rates, the model reproduces the Swiss price path through 2022–2026 with a mean deviation of only a few Rappen per litre (petrol: actual price `r f2(g(oos_tab, "Petrol 95", "actual − M1, war (CHF/l)"))` CHF/l above M1, `r f2(g(oos_tab, "Petrol 95", "actual − M2, war (CHF/l)"))` CHF/l above M2). The model that treats exchange-rate changes separately (M2) comes closer, again pointing to the incomplete pass-through of the strong franc. The largest deviations occur in summer 2022, when Swiss petrol and diesel were about 0.1–0.15 CHF/l above the prediction – the months in which several EU countries temporarily cut fuel taxes, which lowered the EU average but not Swiss import costs. Swiss heating oil, in contrast, reacted more slowly than predicted to the March 2022 spike. The second price shock of 2026 is also predicted well. Monthly prediction errors are larger than in training (higher volatility), but there is no systematic break.
+
+## The story in one paragraph
+
+Swiss fuel prices are essentially **imported**: about 80–90 % of every EU price change reaches Swiss pumps and heating-oil tanks within two months. The steep price increase after the Russian invasion was therefore not a Swiss phenomenon – a model trained only on pre-war data predicts it almost exactly. What did *not* fully reach Swiss consumers is the relief from the **strong franc**: exchange-rate gains are passed on at only about a third for petrol and diesel, which is why Swiss prices stayed higher relative to the EU after 2022. Weather and heating demand play no measurable role.
+
+## Limitations
+
+- Monthly data and a short war period (`r sum(df$war)` months); the M4 interaction estimates have wide confidence intervals.
+- Regression shows association, not causation – the models do not isolate the war from other 2022 effects (post-COVID recovery, inflation).
+- EU prices are an EU-wide weighted average including national taxes; temporary tax cuts in some EU countries (2022) affect the EU series but not Swiss import costs.
+- Residuals are autocorrelated and fat-tailed (see diagnostics); Newey-West standard errors address the first point.
