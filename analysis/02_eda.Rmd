@@ -57,7 +57,7 @@ The analysis uses one monthly dataset built by `R/01_prepare_data.R` from four p
 | Variable | Source | Unit | Frequency (raw) |
 |---|---|---|---|
 | Swiss average prices petrol 95, diesel, heating oil | BFS, consumer price index (LIK) average prices | CHF/l (heating oil: 3'001–6'000 l order) | monthly |
-| EU prices petrol 95, diesel, heating oil | EU Commission, Weekly Oil Bulletin (EU weighted average, incl. taxes) | EUR/l | weekly → monthly mean |
+| EU prices petrol 95, diesel, heating oil | EU Commission, Weekly Oil Bulletin (euro-area weighted average, incl. taxes) | EUR/l | weekly → monthly mean |
 | EUR/CHF exchange rate | SNB | CHF per 1 EUR | monthly mean |
 | Heating degree days (HGT) | BFE | degree days | monthly |
 
@@ -71,6 +71,8 @@ tibble(
   `Missing price/FX values` = sum(is.na(select(df, starts_with("ch_"), starts_with("eu_"), eur_chf)))
 ) %>% kable()
 ```
+
+**"EU" in this report means the euro-area average**, i.e. the countries that use the euro. This fits the EUR/CHF exchange rate used for the conversion. All prices include taxes, because that is what the end customer pays.
 
 **Important:** the series measure different things. Swiss and EU prices contain different taxes (e.g. the Swiss mineral-oil tax is a fixed amount per litre), so we mostly compare **movements** (indices with 2019 = 100 and monthly % changes) rather than price levels. The war indicator is a *period marker*, not proof of a causal effect: other things changed in 2022 too (post-COVID demand recovery, inflation, interest rates).
 
@@ -214,6 +216,31 @@ cors <- long %>%
             `r changes war` = cor(d_ch[war == 1], d_eu[war == 1]))
 kable(cors, digits = 2, caption = "Pearson correlation Swiss vs. EU (CHF) prices")
 ```
+
+The correlation matrix shows all variables of the analysis at once, again as monthly changes.
+
+```{r cor-matrix, fig.height=6}
+cor_vars <- df %>%
+  transmute(`CH petrol` = d_ch_benzin, `CH diesel` = d_ch_diesel, `CH heating oil` = d_ch_heizoel,
+            `EU petrol` = d_eu_benzin, `EU diesel` = d_eu_diesel, `EU heating oil` = d_eu_heizoel,
+            `EUR/CHF` = d_eur_chf, `HDD anomaly` = hgt_anom)
+cor_mat <- cor(cor_vars, use = "complete.obs")
+
+as_tibble(cor_mat, rownames = "x") %>%
+  pivot_longer(-x, names_to = "y", values_to = "r") %>%
+  mutate(x = factor(x, levels = names(cor_vars)),
+         y = factor(y, levels = rev(names(cor_vars)))) %>%
+  ggplot(aes(x, y, fill = r)) +
+  geom_tile(colour = "white") +
+  geom_text(aes(label = sprintf("%.2f", round(r, 2) + 0)), size = 3.5) +
+  scale_fill_gradient2(low = "#d62728", mid = "white", high = "#1f77b4", limits = c(-1, 1)) +
+  labs(title = "Correlation matrix of monthly changes",
+       subtitle = "Prices and exchange rate: monthly % change (EU in CHF); HDD anomaly: deviation from the norm",
+       x = NULL, y = NULL, fill = "r") +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1), panel.grid = element_blank())
+```
+
+Swiss prices move with EU prices and with each other. The exchange rate is only weakly related to Swiss prices, and the weather not at all.
 
 ```{r scatter-changes, fig.height=4}
 long %>%
@@ -411,7 +438,7 @@ h1_pe <- h1 %>% filter(fuel == "Petrol 95")
 
 **H3 – Time lag: supported for petrol and diesel.** For petrol and diesel the EU change of the *previous* month is almost as strongly correlated with the Swiss change as the same-month change (r ≈ 0.7 at lag 0 and lag 1, then drops to ~0 from lag 3). Heating oil reacts mostly within the same month. Part of the lag-1 correlation may come from autocorrelation in the EU series itself (monthly means of weekly data); the modelling part separates this with a lagged regression.
 
-**H5 – Exchange rate: important, but differently than expected.** The franc was on average about 14 % stronger during the war period than in 2019, which made EU fuel roughly 0.2–0.3 CHF/l cheaper in francs. Month-to-month exchange-rate changes correlate only weakly with Swiss price changes (r ≈ 0.15). At the same time the **Swiss–EU price gap widened** after 2022 for all three fuels (petrol: from about −0.16 to +0.11 CHF/l). This suggests that Swiss consumers did not fully benefit from the stronger franc. The same pattern is visible earlier in the index chart: until 2015, when the euro was worth 1.20–1.60 CHF, the EU index (in CHF) lies clearly above the Swiss index; after the SNB gave up the minimum exchange rate in January 2015 the two lines converge. Possible alternative explanation: temporary fuel-tax cuts in several EU countries in 2022 lowered the EU average.
+**H5 – Exchange rate: important, but differently than expected.** The franc was on average about 14 % stronger during the war period than in 2019, which made EU fuel roughly 0.2–0.3 CHF/l cheaper in francs. Month-to-month exchange-rate changes correlate only weakly with Swiss price changes (r ≈ 0.15). At the same time the **Swiss–EU price gap widened** after 2022 for all three fuels (petrol: from about −0.16 to +0.11 CHF/l). Exchange-rate changes therefore seem to reach Swiss prices only partly. One likely reason is that a large share of the price is tax, which does not change with the exchange rate. The same pattern is visible earlier in the index chart: until 2015, when the euro was worth 1.20–1.60 CHF, the EU index (in CHF) lies clearly above the Swiss index; after the SNB gave up the minimum exchange rate in January 2015 the two lines converge. Temporary fuel-tax cuts in several EU countries in 2022 also lowered the EU average.
 
 **H4 – Weather: no visible effect on prices.** Heating degree days follow a clear seasonal pattern, but Swiss price changes show no relation to how cold a month is (r < 0.1), and heating oil – the only fuel used for heating – behaves no differently from petrol and diesel. The negative correlation between the heating-degree-day anomaly and the price gap appears for *all* fuels, including petrol, so it is a time effect (the war winters 2022/23–2024/25 were all warm *and* had a high gap), not a weather effect. This fits the expectation that prices are set on the European market rather than by Swiss demand.
 

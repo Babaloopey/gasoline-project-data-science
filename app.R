@@ -3,453 +3,596 @@ library(tidyverse)
 library(lubridate)
 library(readxl)
 
-ui <- fluidPage(
-  titlePanel("Treibstoffpreis-Vergleich: Schweiz (BFS) vs. Europa (EU Bulletin)"),
-  
-  sidebarLayout(
-    sidebarPanel(
-      dateRangeInput("date_range", "Zeitraum auswählen:",
-                     start = "2019-01-01",
-                     end = Sys.Date(),
-                     format = "yyyy-mm-dd",
-                     language = "de",
-                     separator = " bis ")
-    ),
-    
-    mainPanel(
-      tabsetPanel(
-        tabPanel("Benzin 95", 
-                 br(),
-                 plotOutput("plot_benzin"),
-                 br(),
-                 h4("Datentabelle Benzin 95 (Monatlich)"),
-                 tableOutput("table_benzin")),
-        
-        tabPanel("Diesel", 
-                 br(),
-                 plotOutput("plot_diesel"),
-                 br(),
-                 h4("Datentabelle Diesel (Monatlich)"),
-                 tableOutput("table_diesel")),
+source("R/01_prepare_data.R")
+source("R/02_models.R")
 
-        tabPanel("Heizöl",
-                 br(),
-                 plotOutput("plot_heizoel"),
-                 br(),
-                 h4("Datentabelle Heizöl (Monatlich)"),
-                 p("Schweiz: LIK-Durchschnittspreis, Bezugsmenge 3'001 - 6'000 l (CHF/100 l -> CHF/l). ",
-                   "EU: Weekly Oil Bulletin, Heating gas oil (EUR/1000 l -> EUR/l)."),
-                 tableOutput("table_heizoel")),
+# Fitted once at startup; the model tabs only refit on the prepared data.
+prepared     <- prepare_data()
+model_data   <- build_model_data(prepared)
+data_start   <- min(prepared$date)
+data_end     <- max(prepared$date)
+lag_sel      <- lag_selection(model_data)
+model_months <- sort(unique(model_data$date))
 
-        tabPanel("Wechselkurs EUR/CHF",
-                 br(),
-                 plotOutput("plot_fx"),
-                 br(),
-                 h4("Datentabelle Wechselkurs (Monatlich)"),
-                 p("Monatsdurchschnitt: CHF pro 1 EUR. Gestrichelte Linie = 24.02.2022 (Beginn Ukraine-Krieg)."),
-                 tableOutput("table_fx")),
+war_line <- as.Date("2022-02-24")
 
-        tabPanel("Benzin 95 in CHF",
-                 br(),
-                 plotOutput("plot_benzin_chf"),
-                 br(),
-                 plotOutput("plot_benzin_diff"),
-                 br(),
-                 h4("Datentabelle Benzin 95 mit Wechselkurs (Monatlich)"),
-                 tableOutput("table_benzin_chf")),
+data_ui <- sidebarLayout(
+  sidebarPanel(
+    # A step of one day instead of ~31: fixed month-sized steps drift and skip
+    # months; the server rounds the selection down to whole months.
+    sliderInput("date_range", "Select period:",
+                min = data_start, max = data_end,
+                value = c(as.Date("2019-01-01"), data_end),
+                timeFormat = "%m/%Y", step = 1),
+    helpText("EU = euro-area average (countries that use the euro). All prices include taxes.")
+  ),
 
-        tabPanel("Diesel in CHF",
-                 br(),
-                 plotOutput("plot_diesel_chf"),
-                 br(),
-                 plotOutput("plot_diesel_diff"),
-                 br(),
-                 h4("Datentabelle Diesel mit Wechselkurs (Monatlich)"),
-                 tableOutput("table_diesel_chf")),
+  mainPanel(
+    tabsetPanel(
+      tabPanel("Petrol 95",
+               br(),
+               plotOutput("plot_benzin")),
 
-        tabPanel("Heizöl in CHF",
-                 br(),
-                 plotOutput("plot_heizoel_chf"),
-                 br(),
-                 plotOutput("plot_heizoel_diff"),
-                 br(),
-                 h4("Datentabelle Heizöl mit Wechselkurs (Monatlich)"),
-                 tableOutput("table_heizoel_chf")),
+      tabPanel("Diesel",
+               br(),
+               plotOutput("plot_diesel")),
 
-        tabPanel("Heizgradtage",
-                 br(),
-                 plotOutput("plot_hgt"),
-                 br(),
-                 plotOutput("plot_hgt_saison"),
-                 br(),
-                 h4("Datentabelle Heizgradtage (Monatlich)"),
-                 p("Heizgradtage (HGT) Schweiz, gewichtet (BFE). Je kälter der Monat, desto höher der Wert. ",
-                   "Gestrichelte Linie = 24.02.2022 (Beginn Ukraine-Krieg)."),
-                 tableOutput("table_hgt"))
-      )
+      tabPanel("Heating oil",
+               br(),
+               plotOutput("plot_heizoel"),
+               br(),
+               p("Switzerland: CPI average price, purchase volume 3,001 - 6,000 l (CHF/100 l -> CHF/l). ",
+                 "EU: Weekly Oil Bulletin, heating gas oil (EUR/1000 l -> EUR/l).")),
+
+      tabPanel("Exchange rate EUR/CHF",
+               br(),
+               plotOutput("plot_fx"),
+               br(),
+               p("Monthly average: CHF per 1 EUR. Dashed line = 24.02.2022 (start of the war in Ukraine).")),
+
+      tabPanel("Petrol 95 in CHF",
+               br(),
+               plotOutput("plot_benzin_chf"),
+               br(),
+               plotOutput("plot_benzin_diff")),
+
+      tabPanel("Diesel in CHF",
+               br(),
+               plotOutput("plot_diesel_chf"),
+               br(),
+               plotOutput("plot_diesel_diff")),
+
+      tabPanel("Heating oil in CHF",
+               br(),
+               plotOutput("plot_heizoel_chf"),
+               br(),
+               plotOutput("plot_heizoel_diff")),
+
+      tabPanel("Heating degree days",
+               br(),
+               plotOutput("plot_hgt"),
+               br(),
+               plotOutput("plot_hgt_saison"),
+               br(),
+               p("Heating degree days (HDD) Switzerland, weighted (SFOE). The colder the month, the higher the value. ",
+                 "Dashed line = 24.02.2022 (start of the war in Ukraine)."))
     )
   )
 )
 
+model_ui <- sidebarLayout(
+  sidebarPanel(
+    sliderInput("m_k", "Number of lags K (months):", min = 0, max = MAXLAG, value = 1, step = 1),
+    helpText("K = 1 means: the Swiss price reacts to the EU change in the same month and in the previous month. ",
+             "One lag captures nearly all of the effect; more lags barely improve the model."),
+    helpText("EU = euro-area average (countries that use the euro). All prices include taxes."),
+    conditionalPanel(
+      "input.model_tab == 'war'",
+      checkboxInput("m4_excl", "Exclude the price shock from 03/2026", value = TRUE)
+    ),
+    conditionalPanel(
+      "input.model_tab == 'forecast' || input.model_tab == 'simulator'",
+      selectInput("m_fuel", "Fuel:", choices = unname(FUEL_LABELS))
+    ),
+    conditionalPanel(
+      "input.model_tab == 'forecast'",
+      sliderInput("oos_end", "Train until:",
+                  min = as.Date("2010-01-01"), max = model_months[length(model_months) - 12],
+                  value = as.Date("2021-12-01"), timeFormat = "%m/%Y", step = 1)
+    ),
+    conditionalPanel(
+      "input.model_tab == 'simulator'",
+      sliderInput("sim_eur", "Change of the EU price in EUR (%):", min = -30, max = 30, value = 10, step = 1),
+      sliderInput("sim_fx", "Change of the exchange rate CHF per EUR (%):", min = -15, max = 15, value = 0, step = 1),
+      helpText("Negative exchange-rate change = the franc gets stronger.")
+    ),
+    width = 3
+  ),
+
+  mainPanel(
+    tabsetPanel(
+      id = "model_tab",
+
+      tabPanel("Pass-through (M1)", value = "m1",
+               br(),
+               p("The model explains the monthly change of the Swiss price (in %) by the change of the EU price ",
+                 "in CHF in the same month and in the K previous months. The cumulative pass-through is the sum ",
+                 "of all coefficients: the share of an EU price change that reaches Swiss prices."),
+               plotOutput("plot_m1_coef"),
+               br(),
+               uiOutput("text_m1"),
+               tableOutput("table_m1")),
+
+      tabPanel("Lag selection", value = "lags",
+               br(),
+               p("Model fit (adjusted R²) and AIC for 0 to ", MAXLAG, " lags. ",
+                 "The dashed line marks the selected K."),
+               plotOutput("plot_lags"),
+               tableOutput("table_lags")),
+
+      tabPanel("EUR price vs. exchange rate (M2)", value = "m2",
+               br(),
+               p("The EU price in CHF changes either because the price in euros changes or because the exchange ",
+                 "rate changes. If both are passed on equally, the points are at the same height. One likely reason for a ",
+                 "lower exchange-rate effect: a large share of the price is tax, which does not change with the exchange rate."),
+               plotOutput("plot_m2"),
+               uiOutput("text_m2"),
+               tableOutput("table_m2")),
+
+      tabPanel("Weather (M3)", value = "weather",
+               br(),
+               p("Each point is one month. If cold weather raised prices, the points for heating oil would rise to the ",
+                 "right. Petrol and diesel are not used for heating and serve as a comparison."),
+               plotOutput("plot_m3"),
+               uiOutput("text_m3"),
+               tableOutput("table_m3")),
+
+      tabPanel("Pre-war vs. war (M4)", value = "war",
+               br(),
+               p("Cumulative pass-through before the war and from 03/2022. The war dummy measures an additional ",
+                 "monthly Swiss price increase that is not explained by EU prices."),
+               plotOutput("plot_m4"),
+               uiOutput("text_m4"),
+               tableOutput("table_m4")),
+
+      tabPanel("Forecast", value = "forecast",
+               br(),
+               p("The models are trained only on data up to the selected month. After that, the actual EU prices ",
+                 "and exchange rates are fed in and the Swiss price is predicted from them. If the actual price is ",
+                 "above the forecast, it rose more than the old pattern would suggest."),
+               plotOutput("plot_oos", height = "450px"),
+               tableOutput("table_oos")),
+
+      tabPanel("Simulator", value = "simulator",
+               br(),
+               p("What happens to the Swiss price if the EU price or the exchange rate changes once? ",
+                 "Based on model M2 over the full period. The dashed line shows a complete pass-through."),
+               uiOutput("text_sim"),
+               plotOutput("plot_sim"))
+    ),
+    width = 9
+  )
+)
+
+ui <- navbarPage(
+  "Fuel prices Switzerland vs. EU",
+  tabPanel("Data comparison", data_ui),
+  tabPanel("Models", model_ui)
+)
+
 server <- function(input, output, session) {
-  
-  # 1. BFS-Daten einlesen (Spalte 1 = Datum, Spalte 2 = Benzin, Spalte 3 = Diesel)
-  data_bfs <- reactive({
-    file_path <- "Landesindex CHF Benzin95 und Diesel.xlsx"
-    validate(need(file.exists(file_path), paste("Datei nicht gefunden:", file_path)))
-    
-    df <- read_excel(file_path)
-    
-    df <- df %>%
-      drop_na(1) %>%
-      mutate(
-        raw_val = .[[1]],
-        Date = case_when(
-          inherits(raw_val, c("POSIXt", "Date", "POSIXct")) ~ floor_date(as.Date(raw_val), "month"),
-          is.numeric(raw_val) ~ floor_date(as.Date(raw_val, origin = "1899-12-30"), "month"),
-          TRUE ~ floor_date(as.Date(paste0("01/", as.character(raw_val)), format = "%d/%m/%Y"), "month")
-        )
-      ) %>%
-      filter(!is.na(Date)) %>%
-      select(Date, Benzin95 = 2, Diesel = 3, Heizoel_100l = 4) %>%
-      mutate(across(c(Benzin95, Diesel, Heizoel_100l), as.numeric),
-             # Heizöl im LIK in CHF pro 100 l -> Umrechnung auf 1 l
-             Heizoel = Heizoel_100l / 100) %>%
-      select(Date, Benzin95, Diesel, Heizoel)
-    
-    return(df)
+
+  data_ch <- reactive({
+    read_ch() %>%
+      select(Date = date, Benzin95 = ch_benzin, Diesel = ch_diesel, Heizoel = ch_heizoel)
   })
-  
-  # 2. EU-Daten einlesen (Spalte 1 = Datum, Spalte 2 = Benzin, Spalte 3 = Diesel)
+
   data_eu <- reactive({
-    file_path <- "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx"
-    validate(need(file.exists(file_path), paste("Datei nicht gefunden:", file_path)))
-    
-    df <- read_excel(file_path)
-    
-    df <- df %>%
-      drop_na(1) %>%
-      mutate(
-        raw_val = .[[1]],
-        Date = case_when(
-          inherits(raw_val, c("POSIXt", "Date", "POSIXct")) ~ as.Date(raw_val),
-          is.numeric(raw_val) ~ as.Date(raw_val, origin = "1899-12-30"),
-          TRUE ~ dmy(as.character(raw_val))
-        ),
-        Month = floor_date(Date, "month")
-      ) %>%
-      filter(!is.na(Date)) %>%
-      # Tausendertrennzeichen (') entfernen und in numerisch umwandeln
-      mutate(
-        Benzin_raw = as.numeric(str_replace_all(as.character(.[[2]]), "'", "")),
-        Diesel_raw = as.numeric(str_replace_all(as.character(.[[3]]), "'", "")),
-        Heizoel_raw = as.numeric(str_replace_all(as.character(.[[4]]), "'", ""))
-      ) %>%
-      group_by(Month) %>%
-      summarise(
-        Benzin95_1000l = mean(Benzin_raw, na.rm = TRUE),
-        Diesel_1000l = mean(Diesel_raw, na.rm = TRUE),
-        Heizoel_1000l = mean(Heizoel_raw, na.rm = TRUE),
-        .groups = "drop"
-      ) %>%
-      mutate(
-        # Umrechnung von 1000l auf 1l
-        Benzin95 = Benzin95_1000l / 1000,
-        Diesel = Diesel_1000l / 1000,
-        Heizoel = Heizoel_1000l / 1000,
-        Date = Month
-      ) %>%
-      # Monate ohne Werte (NaN aus mean) als NA behandeln
-      mutate(across(c(Benzin95, Diesel, Heizoel), ~ ifelse(is.nan(.x), NA, .x))) %>%
-      select(Date, Benzin95, Diesel, Heizoel)
-    
-    return(df)
+    read_eu() %>%
+      select(Date = date, Benzin95 = eu_benzin, Diesel = eu_diesel, Heizoel = eu_heizoel)
   })
-  
-  # 3. Wechselkurs einlesen (Spalte 1 = Monat "YYYY-MM", Spalte 2 = CHF pro 1 EUR)
+
   data_fx <- reactive({
-    file_path <- "Euro Exchange.xlsx"
-    validate(need(file.exists(file_path), paste("Datei nicht gefunden:", file_path)))
-
-    read_excel(file_path, col_types = "text") %>%
-      select(Monat = 1, Kurs = 2) %>%
-      mutate(
-        Date = as.Date(paste0(Monat, "-01")),
-        EUR_CHF = as.numeric(Kurs)
-      ) %>%
-      filter(!is.na(Date), !is.na(EUR_CHF)) %>%
-      select(Date, EUR_CHF)
+    read_fx() %>% select(Date = date, EUR_CHF = eur_chf)
   })
 
-  # 4. Heizgradtage einlesen (Jahr, Monat, HGT, CDD) - Kühlgradtage (CDD) werden nicht verwendet
+  # Cooling degree days in the file are not used.
   data_hgt <- reactive({
-    file_path <- "Heizgradtage und Kühlgradtage.csv"
-    validate(need(file.exists(file_path), paste("Datei nicht gefunden:", file_path)))
-
-    read_csv(file_path, show_col_types = FALSE) %>%
+    read_csv("Heizgradtage und Kühlgradtage.csv", show_col_types = FALSE) %>%
       mutate(Date = make_date(Jahr, Monat, 1),
              HGT = as.numeric(HGT)) %>%
       filter(!is.na(Date), !is.na(HGT)) %>%
-      select(Date, Jahr, Monat, HGT)
+      select(Date, Year = Jahr, Month = Monat, HGT)
   })
 
-  filtered_hgt <- reactive({
-    req(data_hgt())
-    data_hgt() %>%
-      filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
-  })
+  in_range <- function(df) {
+    months <- floor_date(as.Date(input$date_range), "month")
+    df %>% filter(Date >= months[1] & Date <= months[2])
+  }
 
-  filtered_fx <- reactive({
-    req(data_fx())
-    data_fx() %>%
-      filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
-  })
+  filtered_hgt <- reactive(in_range(data_hgt()))
+  filtered_fx  <- reactive(in_range(data_fx()))
 
-  # Zusammenführen für Benzin 95
-  merged_benzin <- reactive({
-    req(data_bfs(), data_eu())
-    ch <- data_bfs() %>% select(Date, Schweiz = Benzin95)
-    eu <- data_eu() %>% select(Date, EU = Benzin95)
-    
+  merge_fuel <- function(col) {
+    ch <- data_ch() %>% select(Date, Switzerland = all_of(col))
+    eu <- data_eu() %>% select(Date, EU = all_of(col))
     inner_join(ch, eu, by = "Date") %>%
-      filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
-  })
-  
-  # Zusammenführen für Diesel
-  merged_diesel <- reactive({
-    req(data_bfs(), data_eu())
-    ch <- data_bfs() %>% select(Date, Schweiz = Diesel)
-    eu <- data_eu() %>% select(Date, EU = Diesel)
-    
-    inner_join(ch, eu, by = "Date") %>%
-      filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
-  })
-  
-  # Zusammenführen für Heizöl
-  merged_heizoel <- reactive({
-    req(data_bfs(), data_eu())
-    ch <- data_bfs() %>% select(Date, Schweiz = Heizoel)
-    eu <- data_eu() %>% select(Date, EU = Heizoel)
+      filter(!is.na(Switzerland) | !is.na(EU)) %>%
+      in_range()
+  }
 
-    inner_join(ch, eu, by = "Date") %>%
-      filter(!is.na(Schweiz) | !is.na(EU)) %>%
-      filter(Date >= as.Date(input$date_range[1]) & Date <= as.Date(input$date_range[2]))
-  })
+  merged_benzin  <- reactive(merge_fuel("Benzin95"))
+  merged_diesel  <- reactive(merge_fuel("Diesel"))
+  merged_heizoel <- reactive(merge_fuel("Heizoel"))
 
-  # Plot Benzin 95
-  output$plot_benzin <- renderPlot({
-    df <- merged_benzin()
+  plot_compare <- function(df, product) {
     req(nrow(df) > 0)
-    
-    df_long <- df %>% pivot_longer(cols = c(Schweiz, EU), names_to = "Region", values_to = "Preis")
-    
-    ggplot(df_long, aes(x = Date, y = Preis, color = Region)) +
-      geom_line(linewidth = 1) +
-      labs(title = "Monatlicher Preisvergleich: Benzin 95 (Schweiz vs. EU)", 
-           y = "Preis pro Liter (CHF / EUR)", x = "Zeitraum") +
-      theme_minimal(base_size = 14)
-  })
-  
-  # Plot Diesel
-  output$plot_diesel <- renderPlot({
-    df <- merged_diesel()
-    req(nrow(df) > 0)
-    
-    df_long <- df %>% pivot_longer(cols = c(Schweiz, EU), names_to = "Region", values_to = "Preis")
-    
-    ggplot(df_long, aes(x = Date, y = Preis, color = Region)) +
-      geom_line(linewidth = 1) +
-      labs(title = "Monatlicher Preisvergleich: Diesel (Schweiz vs. EU)", 
-           y = "Preis pro Liter (CHF / EUR)", x = "Zeitraum") +
-      theme_minimal(base_size = 14)
-  })
-  
-  # Plot Heizöl
-  output$plot_heizoel <- renderPlot({
-    df <- merged_heizoel()
-    req(nrow(df) > 0)
-
-    df_long <- df %>% pivot_longer(cols = c(Schweiz, EU), names_to = "Region", values_to = "Preis")
-
-    ggplot(df_long, aes(x = Date, y = Preis, color = Region)) +
+    df %>%
+      pivot_longer(cols = c(Switzerland, EU), names_to = "Region", values_to = "Price") %>%
+      ggplot(aes(x = Date, y = Price, color = Region)) +
       geom_line(linewidth = 1, na.rm = TRUE) +
-      labs(title = "Monatlicher Preisvergleich: Heizöl (Schweiz vs. EU)",
-           y = "Preis pro Liter (CHF / EUR)", x = "Zeitraum") +
+      labs(title = paste0("Monthly price comparison: ", product, " (Switzerland vs. EU)"),
+           y = "Price per litre (CHF / EUR)", x = "Period") +
       theme_minimal(base_size = 14)
-  })
+  }
 
-  # Plot Wechselkurs
+  output$plot_benzin  <- renderPlot(plot_compare(merged_benzin(), "Petrol 95"))
+  output$plot_diesel  <- renderPlot(plot_compare(merged_diesel(), "Diesel"))
+  output$plot_heizoel <- renderPlot(plot_compare(merged_heizoel(), "Heating oil"))
+
   output$plot_fx <- renderPlot({
     df <- filtered_fx()
     req(nrow(df) > 0)
 
     ggplot(df, aes(x = Date, y = EUR_CHF)) +
       geom_line(linewidth = 1, color = "steelblue") +
-      geom_vline(xintercept = as.Date("2022-02-24"), linetype = "dashed", color = "grey40") +
-      labs(title = "Monatlicher Wechselkurs EUR/CHF",
-           y = "CHF pro 1 EUR", x = "Zeitraum") +
+      geom_vline(xintercept = war_line, linetype = "dashed", color = "grey40") +
+      labs(title = "Monthly exchange rate EUR/CHF",
+           y = "CHF per 1 EUR", x = "Period") +
       theme_minimal(base_size = 14)
   })
 
-  # Plot Heizgradtage: Zeitreihe
   output$plot_hgt <- renderPlot({
     df <- filtered_hgt()
     req(nrow(df) > 0)
 
     ggplot(df, aes(x = Date, y = HGT)) +
       geom_col(fill = "#1f77b4", width = 25) +
-      geom_vline(xintercept = as.Date("2022-02-24"), linetype = "dashed", color = "grey40") +
-      labs(title = "Monatliche Heizgradtage Schweiz",
-           y = "Heizgradtage (HGT)", x = "Zeitraum") +
+      geom_vline(xintercept = war_line, linetype = "dashed", color = "grey40") +
+      labs(title = "Monthly heating degree days Switzerland",
+           y = "Heating degree days (HDD)", x = "Period") +
       theme_minimal(base_size = 14)
   })
 
-  # Plot Heizgradtage: Saisonverlauf, eine Linie pro Jahr
   output$plot_hgt_saison <- renderPlot({
     df <- filtered_hgt()
     req(nrow(df) > 0)
 
-    ggplot(df, aes(x = Monat, y = HGT, group = Jahr, color = factor(Jahr))) +
+    ggplot(df, aes(x = Month, y = HGT, group = Year, color = factor(Year))) +
       geom_line(linewidth = 1) +
       geom_point(size = 1.5) +
-      scale_x_continuous(breaks = 1:12,
-                         labels = c("Jan", "Feb", "Mär", "Apr", "Mai", "Jun",
-                                    "Jul", "Aug", "Sep", "Okt", "Nov", "Dez")) +
-      labs(title = "Saisonverlauf der Heizgradtage nach Jahr",
-           y = "Heizgradtage (HGT)", x = "Monat", color = "Jahr") +
+      scale_x_continuous(breaks = 1:12, labels = month.abb) +
+      labs(title = "Seasonal pattern of heating degree days by year",
+           y = "Heating degree days (HDD)", x = "Month", color = "Year") +
       theme_minimal(base_size = 14)
   })
 
-  output$table_hgt <- renderTable({
-    filtered_hgt() %>%
-      arrange(desc(Date)) %>%
-      transmute(Monat = format(Date, "%Y-%m"), Heizgradtage = HGT)
-  }, digits = 1)
-
-  # Tabellen mit formatiertem Monat (YYYY-MM)
-  output$table_benzin <- renderTable({
-    merged_benzin() %>% 
-      mutate(Date = format(Date, "%Y-%m")) %>% 
-      arrange(desc(Date))
-  }, digits = 4)
-  
-  output$table_diesel <- renderTable({
-    merged_diesel() %>%
-      mutate(Date = format(Date, "%Y-%m")) %>%
-      arrange(desc(Date))
-  }, digits = 4)
-
-  output$table_heizoel <- renderTable({
-    merged_heizoel() %>%
-      mutate(Date = format(Date, "%Y-%m")) %>%
-      arrange(desc(Date))
-  }, digits = 4)
-
-  output$table_fx <- renderTable({
-    filtered_fx() %>%
-      mutate(Date = format(Date, "%Y-%m")) %>%
-      rename(`CHF pro EUR` = EUR_CHF) %>%
-      arrange(desc(Date))
-  }, digits = 4)
-
   # ---------------------------------------------------------------------------
-  # Vergleich mit Wechselkurs: EU-Preise (EUR) werden mit EUR/CHF in CHF umgerechnet
+  # EU prices converted from EUR to CHF with the monthly exchange rate
   # ---------------------------------------------------------------------------
 
-  # Hängt den Wechselkurs an einen Schweiz/EU-Datensatz an und rechnet EU in CHF um
   add_fx <- function(merged_df) {
     merged_df %>%
       inner_join(data_fx(), by = "Date") %>%
       mutate(
         EU_CHF = EU * EUR_CHF,
-        Diff_ohne = Schweiz - EU,      # CHF minus EUR (ohne Umrechnung)
-        Diff_mit = Schweiz - EU_CHF    # CHF minus CHF (mit Umrechnung)
+        Diff_raw = Switzerland - EU,
+        Diff_conv = Switzerland - EU_CHF
       )
   }
 
-  merged_benzin_chf  <- reactive({ req(data_fx()); add_fx(merged_benzin()) })
-  merged_diesel_chf  <- reactive({ req(data_fx()); add_fx(merged_diesel()) })
-  merged_heizoel_chf <- reactive({ req(data_fx()); add_fx(merged_heizoel()) })
+  merged_benzin_chf  <- reactive(add_fx(merged_benzin()))
+  merged_diesel_chf  <- reactive(add_fx(merged_diesel()))
+  merged_heizoel_chf <- reactive(add_fx(merged_heizoel()))
 
-  # Preise: Schweiz (CHF), EU original (EUR) und EU umgerechnet (CHF)
-  plot_chf <- function(df, produkt) {
+  plot_chf <- function(df, product) {
+    req(nrow(df) > 0)
     df_long <- df %>%
       select(Date,
-             `Schweiz (CHF)` = Schweiz,
+             `Switzerland (CHF)` = Switzerland,
              `EU original (EUR)` = EU,
-             `EU umgerechnet (CHF)` = EU_CHF) %>%
-      pivot_longer(-Date, names_to = "Reihe", values_to = "Preis")
+             `EU converted (CHF)` = EU_CHF) %>%
+      pivot_longer(-Date, names_to = "Series", values_to = "Price")
 
-    ggplot(df_long, aes(x = Date, y = Preis, color = Reihe, linetype = Reihe)) +
+    ggplot(df_long, aes(x = Date, y = Price, color = Series, linetype = Series)) +
       geom_line(linewidth = 1, na.rm = TRUE) +
-      geom_vline(xintercept = as.Date("2022-02-24"), linetype = "dashed", color = "grey40") +
-      scale_color_manual(values = c("Schweiz (CHF)" = "#d62728",
+      geom_vline(xintercept = war_line, linetype = "dashed", color = "grey40") +
+      scale_color_manual(values = c("Switzerland (CHF)" = "#d62728",
                                     "EU original (EUR)" = "#7f7f7f",
-                                    "EU umgerechnet (CHF)" = "#1f77b4")) +
-      scale_linetype_manual(values = c("Schweiz (CHF)" = "solid",
+                                    "EU converted (CHF)" = "#1f77b4")) +
+      scale_linetype_manual(values = c("Switzerland (CHF)" = "solid",
                                        "EU original (EUR)" = "dotted",
-                                       "EU umgerechnet (CHF)" = "solid")) +
-      labs(title = paste0("Preisvergleich ", produkt, ": EU in EUR vs. EU in CHF"),
-           y = "Preis pro Liter", x = "Zeitraum", color = NULL, linetype = NULL) +
+                                       "EU converted (CHF)" = "solid")) +
+      labs(title = paste0("Price comparison ", product, ": EU in EUR vs. EU in CHF"),
+           y = "Price per litre", x = "Period", color = NULL, linetype = NULL) +
       theme_minimal(base_size = 14) +
       theme(legend.position = "bottom")
   }
 
-  # Preisdifferenz Schweiz - EU, einmal ohne und einmal mit Umrechnung
-  plot_diff <- function(df, produkt) {
+  plot_diff <- function(df, product) {
+    req(nrow(df) > 0)
     df_long <- df %>%
       select(Date,
-             `ohne Umrechnung (CHF - EUR)` = Diff_ohne,
-             `mit Umrechnung (CHF - CHF)` = Diff_mit) %>%
-      pivot_longer(-Date, names_to = "Differenz", values_to = "Wert")
+             `without conversion (CHF - EUR)` = Diff_raw,
+             `with conversion (CHF - CHF)` = Diff_conv) %>%
+      pivot_longer(-Date, names_to = "Difference", values_to = "Value")
 
-    ggplot(df_long, aes(x = Date, y = Wert, color = Differenz)) +
+    ggplot(df_long, aes(x = Date, y = Value, color = Difference)) +
       geom_hline(yintercept = 0, color = "grey60") +
       geom_line(linewidth = 1, na.rm = TRUE) +
-      geom_vline(xintercept = as.Date("2022-02-24"), linetype = "dashed", color = "grey40") +
-      scale_color_manual(values = c("ohne Umrechnung (CHF - EUR)" = "#7f7f7f",
-                                    "mit Umrechnung (CHF - CHF)" = "#1f77b4")) +
-      labs(title = paste0("Preisdifferenz Schweiz - EU: ", produkt),
-           y = "Differenz pro Liter", x = "Zeitraum", color = NULL) +
+      geom_vline(xintercept = war_line, linetype = "dashed", color = "grey40") +
+      scale_color_manual(values = c("without conversion (CHF - EUR)" = "#7f7f7f",
+                                    "with conversion (CHF - CHF)" = "#1f77b4")) +
+      labs(title = paste0("Price difference Switzerland - EU: ", product),
+           y = "Difference per litre", x = "Period", color = NULL) +
       theme_minimal(base_size = 14) +
       theme(legend.position = "bottom")
   }
 
-  table_chf <- function(df) {
-    df %>%
-      arrange(desc(Date)) %>%
-      transmute(Monat = format(Date, "%Y-%m"),
-                `Schweiz (CHF)` = Schweiz,
-                `EU (EUR)` = EU,
-                `CHF pro EUR` = EUR_CHF,
-                `EU (CHF)` = EU_CHF,
-                `Diff. ohne Umrechnung` = Diff_ohne,
-                `Diff. mit Umrechnung` = Diff_mit)
-  }
+  output$plot_benzin_chf  <- renderPlot(plot_chf(merged_benzin_chf(), "Petrol 95"))
+  output$plot_benzin_diff <- renderPlot(plot_diff(merged_benzin_chf(), "Petrol 95"))
 
-  output$plot_benzin_chf <- renderPlot({
-    df <- merged_benzin_chf(); req(nrow(df) > 0); plot_chf(df, "Benzin 95")
-  })
-  output$plot_benzin_diff <- renderPlot({
-    df <- merged_benzin_chf(); req(nrow(df) > 0); plot_diff(df, "Benzin 95")
-  })
-  output$table_benzin_chf <- renderTable({ table_chf(merged_benzin_chf()) }, digits = 4)
+  output$plot_diesel_chf  <- renderPlot(plot_chf(merged_diesel_chf(), "Diesel"))
+  output$plot_diesel_diff <- renderPlot(plot_diff(merged_diesel_chf(), "Diesel"))
 
-  output$plot_diesel_chf <- renderPlot({
-    df <- merged_diesel_chf(); req(nrow(df) > 0); plot_chf(df, "Diesel")
-  })
-  output$plot_diesel_diff <- renderPlot({
-    df <- merged_diesel_chf(); req(nrow(df) > 0); plot_diff(df, "Diesel")
-  })
-  output$table_diesel_chf <- renderTable({ table_chf(merged_diesel_chf()) }, digits = 4)
+  output$plot_heizoel_chf  <- renderPlot(plot_chf(merged_heizoel_chf(), "Heating oil"))
+  output$plot_heizoel_diff <- renderPlot(plot_diff(merged_heizoel_chf(), "Heating oil"))
 
-  output$plot_heizoel_chf <- renderPlot({
-    df <- merged_heizoel_chf(); req(nrow(df) > 0); plot_chf(df, "Heizöl")
+  # ---------------------------------------------------------------------------
+  # Models
+  # ---------------------------------------------------------------------------
+
+  pct <- function(x) paste0(formatC(100 * x, format = "f", digits = 0), " %")
+  num <- function(x, d = 2) formatC(x, format = "f", digits = d)
+  fuel_factor <- function(x) factor(x, levels = FUEL_LABELS)
+  k_label <- function(K) if (K == 0) "in the same month" else paste0("within ", K + 1, " months")
+
+  m1 <- reactive(m1_results(model_data, input$m_k))
+
+  output$plot_m1_coef <- renderPlot({
+    m1()$coefs %>%
+      mutate(fuel = fuel_factor(fuel)) %>%
+      ggplot(aes(factor(lag), estimate)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_col(fill = "#1f77b4", alpha = 0.8) +
+      geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
+      facet_wrap(~ fuel) +
+      labs(title = "Effect of a 1 % EU price change on the Swiss price",
+           subtitle = "By lag in months, with 95 % confidence interval (Newey-West)",
+           x = "Lag (months)", y = "Coefficient") +
+      theme_minimal(base_size = 14)
   })
-  output$plot_heizoel_diff <- renderPlot({
-    df <- merged_heizoel_chf(); req(nrow(df) > 0); plot_diff(df, "Heizöl")
+
+  output$text_m1 <- renderUI({
+    cum <- m1()$cum
+    tags$ul(lapply(seq_len(nrow(cum)), function(i) {
+      r <- cum[i, ]
+      tags$li(tags$b(r$fuel), ": ", pct(r$estimate), " of an EU price change reaches Swiss prices ",
+              k_label(input$m_k), " (95 % CI ", pct(r$ci_low), " to ", pct(r$ci_high), ")",
+              if (input$m_k > 0) paste0(", ", pct(r$share0), " of it in the same month"), ".")
+    }))
   })
-  output$table_heizoel_chf <- renderTable({ table_chf(merged_heizoel_chf()) }, digits = 4)
+
+  output$table_m1 <- renderTable({
+    m1()$cum %>%
+      transmute(Fuel = fuel,
+                `Cumulative pass-through` = estimate,
+                `CI low` = ci_low, `CI high` = ci_high,
+                `Share in same month` = share0,
+                `R²` = R2, `adj. R²` = adj_R2, Months = as.integer(n))
+  }, digits = 3)
+
+  output$plot_lags <- renderPlot({
+    lag_sel %>%
+      mutate(fuel = fuel_factor(fuel)) %>%
+      ggplot(aes(K, adj_R2, color = fuel)) +
+      geom_vline(xintercept = input$m_k, linetype = "dashed", color = "grey40") +
+      geom_line(linewidth = 1) +
+      geom_point(size = 2.5) +
+      scale_x_continuous(breaks = 0:MAXLAG) +
+      labs(title = "Model fit by number of lags",
+           x = "Number of lags K", y = "Adjusted R²", color = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom")
+  })
+
+  output$table_lags <- renderTable({
+    lag_sel %>%
+      group_by(fuel) %>%
+      mutate(`Best K (AIC)` = K[which.min(AIC)]) %>%
+      ungroup() %>%
+      select(Fuel = fuel, K, AIC, `Best K (AIC)`) %>%
+      pivot_wider(names_from = K, values_from = AIC, names_prefix = "AIC K=") %>%
+      relocate(`Best K (AIC)`, .after = last_col())
+  }, digits = 1)
+
+  m2 <- reactive(m2_results(model_data, input$m_k))
+
+  output$plot_m2 <- renderPlot({
+    m2() %>%
+      mutate(fuel = fuel_factor(fuel)) %>%
+      ggplot(aes(fuel, estimate, color = source)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_hline(yintercept = 1, color = "grey60", linetype = "dotted") +
+      geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4),
+                      linewidth = 1, size = 0.8) +
+      scale_color_manual(values = c("#1f77b4", "#ff7f0e")) +
+      labs(title = "Cumulative pass-through by source of the price change",
+           subtitle = "95 % confidence interval (Newey-West); dotted line = complete pass-through",
+           x = NULL, y = "Pass-through", color = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom")
+  })
+
+  output$text_m2 <- renderUI({
+    d <- m2() %>%
+      select(fuel, source, estimate, p_equal) %>%
+      pivot_wider(names_from = source, values_from = estimate)
+    tags$ul(lapply(seq_len(nrow(d)), function(i) {
+      r <- d[i, ]
+      tags$li(tags$b(r$fuel), ": changes of the euro price are passed on at ", pct(r$`EU price in EUR`),
+              ", exchange-rate changes at ", pct(r$`EUR/CHF exchange rate`), ". ",
+              if (r$p_equal < 0.05) "The difference is significant" else "The difference is not significant",
+              " (p = ", num(r$p_equal, 3), ").")
+    }))
+  })
+
+  output$table_m2 <- renderTable({
+    m2() %>%
+      transmute(Fuel = fuel, Source = source, `Pass-through` = estimate,
+                `CI low` = ci_low, `CI high` = ci_high, `p (equal)` = p_equal, `R²` = R2)
+  }, digits = 3)
+
+  m3 <- reactive(m3_results(model_data, input$m_k))
+
+  output$plot_m3 <- renderPlot({
+    ggplot(model_data, aes(hgt_anom, d_ch)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_vline(xintercept = 0, color = "grey60") +
+      geom_point(color = "#1f77b4", alpha = 0.5) +
+      geom_smooth(method = "lm", formula = y ~ x, color = "#d62728") +
+      facet_wrap(~ fuel) +
+      labs(title = "Weather and Swiss price changes",
+           subtitle = "Red line = linear trend with 95 % confidence band",
+           x = "Heating degree days vs. 1991-2020 norm (right = colder)", y = "Monthly price change (%)") +
+      theme_minimal(base_size = 14)
+  })
+
+  output$text_m3 <- renderUI({
+    d <- m3()
+    tags$ul(lapply(seq_len(nrow(d)), function(i) {
+      r <- d[i, ]
+      tags$li(tags$b(r$fuel), ": weather and season ",
+              if (r$p_f < 0.05) "improve the model significantly" else "do not improve the model significantly",
+              " (p = ", num(r$p_f, 3), ").")
+    }))
+  })
+
+  output$table_m3 <- renderTable({
+    m3() %>%
+      transmute(Fuel = fuel, `Effect per 100 HDD (%)` = estimate,
+                `CI low` = ci_low, `CI high` = ci_high,
+                `adj. R² without weather` = adj_R2_m1, `adj. R² with weather` = adj_R2_m3,
+                `p (F-test)` = p_f)
+  }, digits = 3)
+
+  m4 <- reactive(m4_results(model_data, input$m_k, input$m4_excl))
+
+  output$plot_m4 <- renderPlot({
+    m4() %>%
+      mutate(fuel = fuel_factor(fuel),
+             period = factor(period, levels = c("pre-war", "war period"))) %>%
+      ggplot(aes(fuel, estimate, color = period)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4),
+                      linewidth = 1, size = 0.8) +
+      scale_color_manual(values = c("grey40", "#d62728")) +
+      labs(title = "Cumulative pass-through before and during the war",
+           subtitle = "95 % confidence interval (Newey-West)",
+           x = NULL, y = "Pass-through", color = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom")
+  })
+
+  output$text_m4 <- renderUI({
+    d <- m4() %>% distinct(fuel, p_interaction, war_coef, war_p)
+    tags$ul(lapply(seq_len(nrow(d)), function(i) {
+      r <- d[i, ]
+      tags$li(tags$b(r$fuel), ": the pass-through ",
+              if (r$p_interaction < 0.05) "changed significantly" else "did not change significantly",
+              " (p = ", num(r$p_interaction, 3), "). Additional price increase during the war: ",
+              num(r$war_coef), " % per month (p = ", num(r$war_p, 3), ").")
+    }))
+  })
+
+  output$table_m4 <- renderTable({
+    m4() %>%
+      transmute(Fuel = fuel, Period = period, `Pass-through` = estimate,
+                `CI low` = ci_low, `CI high` = ci_high,
+                `p (change)` = p_interaction,
+                `War dummy (%/month)` = war_coef, `p dummy` = war_p)
+  }, digits = 3)
+
+  oos <- reactive({
+    oos_forecast(model_data, input$m_fuel, floor_date(as.Date(input$oos_end), "month"), input$m_k)
+  })
+
+  output$plot_oos <- renderPlot({
+    res <- oos()
+    train_end <- max(res$train$date)
+    actual <- bind_rows(res$train, res$path) %>%
+      filter(date >= train_end %m-% years(4)) %>%
+      transmute(date, Series = "Actual price", Price = ch)
+    pred <- res$path %>%
+      select(date, `Forecast M1 (EU price in CHF)` = pred_a,
+             `Forecast M2 (EUR price + exchange rate)` = pred_b) %>%
+      pivot_longer(-date, names_to = "Series", values_to = "Price")
+
+    ggplot(bind_rows(actual, pred), aes(date, Price, color = Series, linetype = Series)) +
+      annotate("rect", xmin = SHOCK_2026, xmax = max(model_data$date), ymin = -Inf, ymax = Inf,
+               fill = "grey50", alpha = 0.10) +
+      geom_vline(xintercept = train_end, color = "black", linewidth = 0.4) +
+      geom_vline(xintercept = war_line, linetype = "dashed", color = "grey40") +
+      geom_line(linewidth = 1) +
+      scale_color_manual(values = c("Actual price" = "black",
+                                    "Forecast M1 (EU price in CHF)" = "#1f77b4",
+                                    "Forecast M2 (EUR price + exchange rate)" = "#ff7f0e")) +
+      scale_linetype_manual(values = c("Actual price" = "solid",
+                                       "Forecast M1 (EU price in CHF)" = "dashed",
+                                       "Forecast M2 (EUR price + exchange rate)" = "dashed")) +
+      labs(title = paste0(input$m_fuel, ": actual price vs. forecast"),
+           subtitle = paste0("Trained until ", format(train_end, "%m/%Y"),
+                             " (solid line); dashed = start of the war; grey = 2026 price shock"),
+           x = NULL, y = "CHF per litre", color = NULL, linetype = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom")
+  })
+
+  output$table_oos <- renderTable(oos()$metrics, digits = 3)
+
+  sim <- reactive(simulate_shock(model_data, input$m_fuel, input$m_k, input$sim_eur, input$sim_fx))
+
+  output$text_sim <- renderUI({
+    s <- sim()
+    end <- s[nrow(s), ]
+    full <- s$p_last[1] * exp((input$sim_eur + input$sim_fx) / 100)
+    tags$p(
+      "Last price (", format(s$last_date[1], "%m/%Y"), "): ", tags$b(num(s$p_last[1]), " CHF/l"), ". ",
+      if (input$m_k == 0) "In the same month" else paste0("After ", input$m_k, if (input$m_k == 1) " month" else " months"),
+      " the model expects ", tags$b(num(end$price), " CHF/l"), " (", num(end$price - s$p_last[1]), " CHF/l). ",
+      "With complete pass-through it would be ", num(full), " CHF/l."
+    )
+  })
+
+  output$plot_sim <- renderPlot({
+    s <- sim()
+    s %>%
+      transmute(lag,
+                `EU price in EUR` = cumsum(effect_eur),
+                `Exchange rate` = cumsum(effect_fx)) %>%
+      pivot_longer(-lag, names_to = "Source", values_to = "Contribution") %>%
+      ggplot(aes(factor(lag), Contribution, fill = Source)) +
+      geom_hline(yintercept = 0, color = "grey60") +
+      geom_col(width = 0.6) +
+      geom_hline(yintercept = input$sim_eur + input$sim_fx, linetype = "dashed", color = "grey30") +
+      geom_point(data = s, aes(factor(lag), cum), inherit.aes = FALSE, size = 3) +
+      scale_fill_manual(values = c("EU price in EUR" = "#1f77b4", "Exchange rate" = "#ff7f0e")) +
+      labs(title = paste0(input$m_fuel, ": cumulative change of the Swiss price"),
+           subtitle = "Bars = contributions, point = total, dashed = complete pass-through",
+           x = "Months after the change", y = "Change in %", fill = NULL) +
+      theme_minimal(base_size = 14) +
+      theme(legend.position = "bottom")
+  })
 }
 
 shinyApp(ui = ui, server = server)
