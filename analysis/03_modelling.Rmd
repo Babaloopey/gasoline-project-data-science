@@ -20,63 +20,19 @@ knitr::opts_knit$set(root.dir = normalizePath(".."))
 
 ```{r load}
 source("R/01_prepare_data.R")
+# Model specifications are shared with the Shiny app (app.R).
+source("R/02_models.R")
 library(knitr)
-library(broom)
-library(lmtest)
-library(sandwich)
 
 df <- prepare_data()
 
-MAXLAG      <- 6
 # Chosen in the section "How many lags?".
-K_MAIN      <- 1
-SHOCK_2026  <- as.Date("2026-03-01")
-TRAIN_END   <- as.Date("2021-12-01")
+K_MAIN    <- 1
+TRAIN_END <- as.Date("2021-12-01")
 
-fuel_labels <- c(benzin = "Petrol 95", diesel = "Diesel", heizoel = "Heating oil")
-
-# d_eu = d_eur + d_fx holds exactly because all changes are log differences.
-long <- map_dfr(FUELS, function(f) {
-  eu_col <- paste0("eu_", f)
-  df %>% transmute(
-    date, year, month, war, hgt_anom,
-    fuel  = fuel_labels[[f]],
-    ch    = .data[[paste0("ch_", f)]],
-    d_ch  = .data[[paste0("d_ch_", f)]],
-    d_eu  = .data[[paste0("d_eu_", f)]],
-    d_eur = 100 * (log(.data[[eu_col]]) - log(dplyr::lag(.data[[eu_col]]))),
-    d_fx  = d_eur_chf
-  )
-}) %>%
-  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
-  group_by(fuel) %>% arrange(date, .by_group = TRUE)
-
-for (v in c("d_eu", "d_eur", "d_fx")) for (k in 1:MAXLAG) {
-  long <- long %>% mutate("{v}_l{k}" := dplyr::lag(.data[[v]], k))
-}
-long <- ungroup(long)
-
-# Drop the first MAXLAG + 1 months for every model, not just the long-lag ones,
-# so all models are fitted on the same sample and stay comparable.
-est <- long %>% filter(date >= PERIOD_START %m+% months(MAXLAG + 1))
-
-lag_terms <- function(v, K) c(v, if (K > 0) paste0(v, "_l", 1:K))
-fit_lm    <- function(data, rhs) lm(reformulate(rhs, "d_ch"), data = data)
-nw        <- function(m) NeweyWest(m, lag = 3, prewhite = FALSE)
-tidy_nw   <- function(m) tidy(coeftest(m, vcov. = nw(m)))
-
-# weights is a named vector, e.g. c(d_eu = 1, d_eu_l1 = 1) for the cumulative pass-through.
-lin_comb <- function(m, weights) {
-  a <- setNames(rep(0, length(coef(m))), names(coef(m)))
-  a[names(weights)] <- weights
-  est <- sum(a * coef(m))
-  se  <- sqrt(drop(t(a) %*% nw(m) %*% a))
-  tibble(estimate = est, se = se, ci_low = est - 1.96 * se, ci_high = est + 1.96 * se,
-         p = 2 * pnorm(-abs(est / se)))
-}
-ones <- function(terms) setNames(rep(1, length(terms)), terms)
-
-by_fuel <- split(est, est$fuel)
+est     <- build_model_data(df)
+by_fuel <- split_by_fuel(est)
+rhs_m1  <- lag_terms("d_eu", K_MAIN)
 
 theme_set(theme_minimal(base_size = 12) + theme(legend.position = "bottom"))
 ```
@@ -118,12 +74,7 @@ map_dfr(m0, function(m) {
 We fit the model with 0 to `r MAXLAG` lags on the same sample and compare AIC (lower = better) and adjusted R².
 
 ```{r lag-selection}
-lag_sel <- map_dfr(names(by_fuel), function(fu) {
-  map_dfr(0:MAXLAG, function(K) {
-    m <- fit_lm(by_fuel[[fu]], lag_terms("d_eu", K))
-    tibble(fuel = fu, K = K, AIC = AIC(m), adj_R2 = summary(m)$adj.r.squared)
-  })
-})
+lag_sel <- lag_selection(est)
 
 lag_sel %>%
   select(fuel, K, AIC) %>%
@@ -142,18 +93,15 @@ lag_sel %>%
 ## Lag coefficients
 
 ```{r m1}
-rhs_m1 <- lag_terms("d_eu", K_MAIN)
-m1 <- map(by_fuel, fit_lm, rhs = rhs_m1)
+m1_res <- m1_results(est, K_MAIN)
+m1 <- m1_res$models
 
-m1_coef <- map_dfr(m1, tidy_nw, .id = "fuel") %>%
-  filter(term != "(Intercept)") %>%
-  mutate(lag = as.integer(str_extract(term, "\\d+$")) %>% replace_na(0L),
-         fuel = factor(fuel, levels = fuel_labels))
-
-ggplot(m1_coef, aes(factor(lag), estimate)) +
+m1_res$coefs %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS)) %>%
+  ggplot(aes(factor(lag), estimate)) +
   geom_hline(yintercept = 0, colour = "grey60") +
   geom_col(fill = "#1f77b4", alpha = 0.8) +
-  geom_errorbar(aes(ymin = estimate - 1.96 * std.error, ymax = estimate + 1.96 * std.error), width = 0.2) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.2) +
   facet_wrap(~ fuel) +
   labs(title = "M1: Effect of a 1 % EU price change on the Swiss price change",
        subtitle = "By delay in months, with 95 % confidence interval (Newey-West)",
@@ -161,11 +109,8 @@ ggplot(m1_coef, aes(factor(lag), estimate)) +
 ```
 
 ```{r m1-cum}
-m1_cum <- map_dfr(m1, function(m) {
-  bind_cols(lin_comb(m, ones(rhs_m1)),
-            tibble(`share in month 0` = coef(m)["d_eu"] / sum(coef(m)[rhs_m1]),
-                   R2 = summary(m)$r.squared))
-}, .id = "fuel")
+m1_cum <- m1_res$cum %>%
+  select(fuel, estimate, se, ci_low, ci_high, p, `share in month 0` = share0, R2)
 kable(m1_cum, digits = 3, caption = "M1: cumulative pass-through (sum of lag 0 to K)")
 ```
 
@@ -174,27 +119,21 @@ kable(m1_cum, digits = 3, caption = "M1: cumulative pass-through (sum of lag 0 t
 The EU price in CHF changes for two reasons: the EU price in euros moves, or the exchange rate moves. If Swiss prices react equally to both, the two cumulative pass-through values should be the same.
 
 ```{r m2}
-rhs_m2 <- c(lag_terms("d_eur", K_MAIN), lag_terms("d_fx", K_MAIN))
-m2 <- map(by_fuel, fit_lm, rhs = rhs_m2)
+m2_long <- m2_results(est, K_MAIN)
 
-m2_tab <- map_dfr(m2, function(m) {
-  eur  <- lin_comb(m, ones(lag_terms("d_eur", K_MAIN)))
-  fx   <- lin_comb(m, ones(lag_terms("d_fx", K_MAIN)))
-  diff <- lin_comb(m, c(ones(lag_terms("d_eur", K_MAIN)), -ones(lag_terms("d_fx", K_MAIN))))
-  tibble(`pass-through EUR price` = eur$estimate, `se EUR` = eur$se,
-         `pass-through FX` = fx$estimate, `se FX` = fx$se,
-         `difference` = diff$estimate, `p (equal)` = diff$p,
-         R2 = summary(m)$r.squared)
-}, .id = "fuel")
+m2_tab <- m2_long %>%
+  select(fuel, source, estimate, se, difference, p_equal, R2) %>%
+  pivot_wider(names_from = source, values_from = c(estimate, se)) %>%
+  transmute(fuel,
+            `pass-through EUR price` = `estimate_EU price in EUR`, `se EUR` = `se_EU price in EUR`,
+            `pass-through FX` = `estimate_EUR/CHF exchange rate`, `se FX` = `se_EUR/CHF exchange rate`,
+            difference, `p (equal)` = p_equal, R2)
 kable(m2_tab, digits = 3, caption = "M2: cumulative pass-through of EUR price changes vs. exchange-rate changes")
 ```
 
 ```{r m2-plot, fig.height=3.5}
-map_dfr(m2, function(m) bind_rows(
-  lin_comb(m, ones(lag_terms("d_eur", K_MAIN))) %>% mutate(source = "EU price in EUR"),
-  lin_comb(m, ones(lag_terms("d_fx",  K_MAIN))) %>% mutate(source = "EUR/CHF exchange rate")
-), .id = "fuel") %>%
-  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+m2_long %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS)) %>%
   ggplot(aes(fuel, estimate, colour = source)) +
   geom_hline(yintercept = 0, colour = "grey60") +
   geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4)) +
@@ -228,35 +167,25 @@ map_dfr(names(by_fuel), function(fu) {
 M1 is interacted with the war dummy: the EU coefficients may differ before and after March 2022, and the war dummy itself captures an extra average monthly price increase. To keep the war period clean, the months of the second price shock from `r format(SHOCK_2026, "%m/%Y")` are excluded here (they are analysed out-of-sample in section 7).
 
 ```{r m4}
-est_m4   <- est %>% filter(date < SHOCK_2026)
-by_fuel4 <- split(est_m4, est_m4$fuel)
-int_terms <- paste0(rhs_m1, ":war")
+m4_long <- m4_results(est, K_MAIN, exclude_shock = TRUE)
 
-m4_r <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war"))
-m4   <- map(by_fuel4, fit_lm, rhs = c(rhs_m1, "war", int_terms))
-
-m4_tab <- map_dfr(names(by_fuel4), function(fu) {
-  m <- m4[[fu]]
-  pre <- lin_comb(m, ones(rhs_m1))
-  war <- lin_comb(m, c(ones(rhs_m1), ones(int_terms)))
-  wd  <- tidy_nw(m4_r[[fu]]) %>% filter(term == "war")
-  tibble(fuel = fu,
-         `pass-through pre-war` = pre$estimate,
-         `pass-through war` = war$estimate,
-         `p (interactions = 0)` = waldtest(m4_r[[fu]], m, vcov = nw)$`Pr(>F)`[2],
-         `war dummy (%/month)` = wd$estimate,
-         `p war dummy` = wd$p.value)
-})
+m4_tab <- m4_long %>%
+  select(fuel, period, estimate, p_interaction, war_coef, war_p) %>%
+  pivot_wider(names_from = period, values_from = estimate) %>%
+  transmute(fuel,
+            `pass-through pre-war` = `pre-war`,
+            `pass-through war` = `war period`,
+            `p (interactions = 0)` = p_interaction,
+            `war dummy (%/month)` = war_coef,
+            `p war dummy` = war_p)
 kable(m4_tab, digits = 3,
       caption = "M4: cumulative pass-through before vs. during the war, and extra monthly drift in the war period")
 ```
 
 ```{r m4-plot, fig.height=3.5}
-map_dfr(names(by_fuel4), function(fu) bind_rows(
-  lin_comb(m4[[fu]], ones(rhs_m1)) %>% mutate(period = "pre-war"),
-  lin_comb(m4[[fu]], c(ones(rhs_m1), ones(int_terms))) %>% mutate(period = "war (03/2022–02/2026)")
-) %>% mutate(fuel = fu)) %>%
-  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+m4_long %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS),
+         period = recode(period, "war period" = "war (03/2022–02/2026)")) %>%
   ggplot(aes(fuel, estimate, colour = period)) +
   geom_pointrange(aes(ymin = ci_low, ymax = ci_high), position = position_dodge(width = 0.4)) +
   scale_colour_manual(values = c("grey40", "#d62728")) +
@@ -269,23 +198,14 @@ map_dfr(names(by_fuel4), function(fu) bind_rows(
 We train M1 (EU price in CHF) and M2 (EUR price and exchange rate separately) on **pre-war data only** (up to `r format(TRAIN_END, "%m/%Y")`), then use the actual EU prices and exchange rates from 2022 onwards to predict the Swiss monthly changes. Chaining the predicted changes from the last known price gives a predicted Swiss price **level**. If the actual Swiss price lies above the prediction, Swiss prices rose more (or fell less) than the pre-war pattern implies.
 
 ```{r oos}
-oos <- map_dfr(names(by_fuel), function(fu) {
-  d     <- by_fuel[[fu]]
-  train <- d %>% filter(date <= TRAIN_END)
-  test  <- d %>% filter(date >  TRAIN_END)
-  p0    <- train$ch[nrow(train)]
-  mA <- fit_lm(train, rhs_m1)
-  mB <- fit_lm(train, rhs_m2)
-  test %>% mutate(
-    fuel = fu,
-    pred_d_A = predict(mA, newdata = test),
-    pred_d_B = predict(mB, newdata = test),
-    `Model M1 (EU price in CHF)`       = p0 * exp(cumsum(pred_d_A) / 100),
-    `Model M2 (EUR price + FX split)`  = p0 * exp(cumsum(pred_d_B) / 100),
-    rmse_train_A = sqrt(mean(residuals(mA)^2)),
-    rmse_train_B = sqrt(mean(residuals(mB)^2))
-  )
-}) %>% mutate(fuel = factor(fuel, levels = fuel_labels))
+oos <- map_dfr(FUEL_LABELS, function(fu) {
+  res <- oos_forecast(est, fu, TRAIN_END, K_MAIN)
+  res$path %>% mutate(rmse_train_A = res$metrics$`RMSE training (pp)`[1])
+}) %>%
+  rename(pred_d_A = pred_d_a, pred_d_B = pred_d_b,
+         `Model M1 (EU price in CHF)` = pred_a,
+         `Model M2 (EUR price + FX split)` = pred_b) %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS))
 
 oos %>%
   select(date, fuel, Actual = ch, `Model M1 (EU price in CHF)`, `Model M2 (EUR price + FX split)`) %>%
@@ -337,7 +257,7 @@ map_dfr(m1, function(m) {
 ```{r resid-plot, fig.height=5}
 map_dfr(m1, function(m) tibble(date = by_fuel[[1]]$date, fitted = fitted(m), resid = residuals(m)),
         .id = "fuel") %>%
-  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS)) %>%
   ggplot(aes(date, resid)) +
   geom_hline(yintercept = 0, colour = "grey60") +
   geom_line(colour = "#555555") +
@@ -348,7 +268,7 @@ map_dfr(m1, function(m) tibble(date = by_fuel[[1]]$date, fitted = fitted(m), res
 
 ```{r resid-qq, fig.height=3.5}
 map_dfr(m1, function(m) tibble(resid = residuals(m)), .id = "fuel") %>%
-  mutate(fuel = factor(fuel, levels = fuel_labels)) %>%
+  mutate(fuel = factor(fuel, levels = FUEL_LABELS)) %>%
   ggplot(aes(sample = resid)) +
   stat_qq(alpha = 0.5) + stat_qq_line(colour = "#d62728") +
   facet_wrap(~ fuel) +
