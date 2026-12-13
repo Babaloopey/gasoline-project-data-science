@@ -198,7 +198,7 @@ server <- function(input, output, session) {
 
   # Cooling degree days in the file are not used.
   data_hgt <- reactive({
-    read_csv("Heizgradtage und Kühlgradtage.csv", show_col_types = FALSE) %>%
+    read_csv(file.path(RAW_DIR, "Heizgradtage und Kühlgradtage.csv"), show_col_types = FALSE) %>%
       mutate(Date = make_date(Jahr, Monat, 1),
              HGT = as.numeric(HGT)) %>%
       filter(!is.na(Date), !is.na(HGT)) %>%
