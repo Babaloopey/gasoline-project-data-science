@@ -12,6 +12,8 @@ WAR_START    <- as.Date("2022-03-01")
 INDEX_BASE   <- 2019
 NORM_YEARS   <- 1991:2020
 
+RAW_DIR <- "data/raw"
+
 FUELS <- c("benzin", "diesel", "heizoel")
 
 # Depending on the cell, readxl returns a date, an Excel serial number or text.
@@ -26,7 +28,7 @@ parse_excel_date <- function(x) {
 
 to_num <- function(x) as.numeric(str_remove_all(as.character(x), "'"))
 
-read_ch <- function(path = "Landesindex CHF Benzin95 und Diesel.xlsx") {
+read_ch <- function(path = file.path(RAW_DIR, "Landesindex CHF Benzin95 und Diesel.xlsx")) {
   read_excel(path) %>%
     select(raw_date = 1, ch_benzin = 2, ch_diesel = 3, ch_heizoel_100l = 4) %>%
     mutate(date = floor_date(parse_excel_date(raw_date), "month")) %>%
@@ -36,7 +38,7 @@ read_ch <- function(path = "Landesindex CHF Benzin95 und Diesel.xlsx") {
     select(date, ch_benzin, ch_diesel, ch_heizoel)
 }
 
-read_eu <- function(path = "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx") {
+read_eu <- function(path = file.path(RAW_DIR, "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx")) {
   read_excel(path) %>%
     select(raw_date = 1, eu_benzin = 2, eu_diesel = 3, eu_heizoel = 4) %>%
     mutate(date = floor_date(parse_excel_date(raw_date), "month")) %>%
@@ -50,7 +52,7 @@ read_eu <- function(path = "Weekly Oil Bulletin Euro Benzin95 und Diesel.xlsx") 
     mutate(across(starts_with("eu_"), ~ if_else(is.nan(.x), NA_real_, .x)))
 }
 
-read_fx <- function(path = "Euro Exchange.xlsx") {
+read_fx <- function(path = file.path(RAW_DIR, "Euro Exchange.xlsx")) {
   read_excel(path, col_types = "text") %>%
     select(month = 1, eur_chf = 2) %>%
     mutate(date = ymd(paste0(month, "-01"), quiet = TRUE),
@@ -59,7 +61,7 @@ read_fx <- function(path = "Euro Exchange.xlsx") {
     select(date, eur_chf)
 }
 
-read_hgt <- function(path = "Heizgradtage und Kühlgradtage.csv") {
+read_hgt <- function(path = file.path(RAW_DIR, "Heizgradtage und Kühlgradtage.csv")) {
   hgt <- read_csv(path, show_col_types = FALSE) %>%
     transmute(date = make_date(Jahr, Monat, 1), hgt = as.numeric(HGT)) %>%
     filter(!is.na(date), !is.na(hgt))
@@ -146,10 +148,10 @@ prepare_data <- function() {
 
 if (sys.nframe() == 0) {
   df <- prepare_data()
-  dir.create("data", showWarnings = FALSE)
-  write_csv(df, "data/monthly.csv")
+  dir.create("data/processed", recursive = TRUE, showWarnings = FALSE)
+  write_csv(df, "data/processed/monthly.csv")
 
-  cat(sprintf("data/monthly.csv: %d months (%s to %s), %d columns\n",
+  cat(sprintf("data/processed/monthly.csv: %d months (%s to %s), %d columns\n",
               nrow(df), format(min(df$date), "%Y-%m"), format(max(df$date), "%Y-%m"), ncol(df)))
   cat("\nMissing values per column (only > 0):\n")
   na <- colSums(is.na(df)); print(na[na > 0])
